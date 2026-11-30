@@ -17,7 +17,9 @@ class PlannerProvider extends ChangeNotifier {
   StudentProfile _profile = StudentProfile.defaultProfile();
   List<ConflictIssue> _currentIssues = [];
   bool _isLoading = true;
-  bool _isAuthenticated = true; // Simulated Auth State
+  bool _isAuthenticated = false; // Bắt đầu ở màn hình Đăng nhập / Đăng ký trước khi vào app
+  bool _isAdmin = false; // Quyền Quản trị viên (Admin)
+  Map<String, dynamic>? _adminProfile;
 
   // Filter & Search states
   String _searchQuery = '';
@@ -33,6 +35,8 @@ class PlannerProvider extends ChangeNotifier {
   List<ConflictIssue> get currentIssues => _currentIssues;
   bool get isLoading => _isLoading;
   bool get isAuthenticated => _isAuthenticated;
+  bool get isAdmin => _isAdmin;
+  Map<String, dynamic>? get adminProfile => _adminProfile;
 
   String get searchQuery => _searchQuery;
   String get selectedDepartment => _selectedDepartment;
@@ -526,6 +530,8 @@ class PlannerProvider extends ChangeNotifier {
     String? cohort,
   }) {
     _isAuthenticated = true;
+    _isAdmin = false;
+    _adminProfile = null;
     final cleanId = studentId.trim();
     final ttnStudent = TTNDatabase.getStudent(cleanId);
     final effName = fullName ?? (ttnStudent != null ? ttnStudent['fullName'] as String : _profile.fullName);
@@ -581,8 +587,28 @@ class PlannerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Đăng nhập tài khoản Quản trị viên (Admin)
+  void loginAdmin({
+    required String username,
+    required String fullName,
+    String? role,
+    String? email,
+  }) {
+    _isAuthenticated = true;
+    _isAdmin = true;
+    _adminProfile = {
+      'username': username,
+      'fullName': fullName,
+      'role': role ?? 'Trưởng phòng Đào tạo ĐH Tây Nguyên',
+      'email': email ?? '$username@ttn.edu.vn',
+    };
+    notifyListeners();
+  }
+
   void logout() {
     _isAuthenticated = false;
+    _isAdmin = false;
+    _adminProfile = null;
     notifyListeners();
   }
 

@@ -238,7 +238,7 @@ class StudentProfile {
         faculty: 'Khoa Kỹ thuật - Công nghệ',
         major: '103 Công nghệ thông tin',
         cohort: 'Công nghệ thông tin K23',
-        currentGpa: 2.17,
+        currentGpa: 2.19,
         targetGpa: 3.00,
         trainingPoints: 85,
         academicWarning: AcademicWarning.none,

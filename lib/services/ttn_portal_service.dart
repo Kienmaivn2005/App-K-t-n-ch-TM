@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../domain/models/school_week_schedule.dart';
 import 'academic_date_engine.dart';
+import 'storage_service.dart';
 import 'ttn_database.dart';
 
 /// Kết quả tra cứu thời khóa biểu trực tuyến từ Cổng TTN
@@ -66,15 +67,43 @@ class TTNPortalService {
 
     // 1. Thử gọi qua Proxy nội bộ nếu đang chạy trên Flutter Web (tránh lỗi CORS trình duyệt)
     if (kIsWeb) {
-      try {
-        final origin = Uri.base.origin;
-        final proxyUri = Uri.parse('$origin/api/ttn?msv=$cleanMsv');
-        final res = await http.get(proxyUri).timeout(const Duration(seconds: 12));
-        if (res.statusCode == 200 && res.body.isNotEmpty) {
-          htmlResponse = utf8.decode(res.bodyBytes, allowMalformed: true);
+      final originsToTry = <String>{
+        Uri.base.origin,
+        'http://127.0.0.1:8080',
+        'http://127.0.0.1',
+        'http://localhost:8080',
+        'http://localhost',
+        'http://192.168.1.4:8080',
+        'http://192.168.1.4',
+        'http://192.168.1.66:8080',
+        'http://192.168.1.66',
+        'http://192.168.1.60:8080',
+        'http://192.168.1.60',
+      }.toList();
+
+      for (final orig in originsToTry) {
+        if (htmlResponse != null && htmlResponse.isNotEmpty) break;
+        try {
+          final proxyUri = Uri.parse('$orig/api/ttn?msv=$cleanMsv');
+          final res = await http.get(proxyUri).timeout(const Duration(seconds: 8));
+          if (res.statusCode == 200 && res.body.isNotEmpty && !res.body.startsWith('Error:')) {
+            htmlResponse = utf8.decode(res.bodyBytes, allowMalformed: true);
+            break;
+          }
+        } catch (e) {
+          lastError = e.toString();
         }
-      } catch (e) {
-        lastError = e.toString();
+
+        if (htmlResponse == null || htmlResponse.isEmpty) {
+          try {
+            final schedUri = Uri.parse('$orig/api/student/schedule/$cleanMsv');
+            final res = await http.get(schedUri).timeout(const Duration(seconds: 8));
+            if (res.statusCode == 200 && res.body.isNotEmpty && !res.body.startsWith('Error:')) {
+              htmlResponse = utf8.decode(res.bodyBytes, allowMalformed: true);
+              break;
+            }
+          } catch (_) {}
+        }
       }
     }
 
@@ -112,6 +141,8 @@ class TTNPortalService {
         final parsed = parsePortalHtml(cleanMsv, htmlResponse);
         if (parsed.success) {
           _cachedResults[cleanMsv] = parsed;
+          // Lưu HTML vào bộ nhớ cục bộ để dùng offline vĩnh viễn
+          StorageService.saveTTNHtml(cleanMsv, htmlResponse);
           // Đồng bộ tự động vào cơ sở dữ liệu TTNDatabase
           TTNDatabase.registerOrUpdateStudentFromWeb(
             msv: cleanMsv,
@@ -128,17 +159,40 @@ class TTNPortalService {
       }
     }
 
-    // 4. Nếu mất mạng hoặc web trường lỗi, thử tra cứu trong cơ sở dữ liệu nội bộ sẵn có
+    // 3.5. Nếu mạng không phản hồi, thử nạp lại từ bộ nhớ đệm vĩnh viễn (LocalStorage/SharedPreferences)
+    try {
+      final cachedHtml = await StorageService.loadTTNHtml(cleanMsv);
+      if (cachedHtml != null && cachedHtml.isNotEmpty) {
+        final parsed = parsePortalHtml(cleanMsv, cachedHtml);
+        if (parsed.success) {
+          _cachedResults[cleanMsv] = parsed;
+          TTNDatabase.registerOrUpdateStudentFromWeb(
+            msv: cleanMsv,
+            fullName: parsed.fullName,
+            slots: parsed.slots,
+            weekSchedules: parsed.weekSchedules,
+          );
+          return parsed;
+        }
+      }
+    } catch (_) {}
+
+    // 4. Nếu mất mạng hoặc web trường lỗi, tra cứu trong cơ sở dữ liệu nội bộ sẵn có
     final existingStudent = TTNDatabase.getStudent(cleanMsv);
     if (existingStudent != null) {
       final name = existingStudent['fullName'] as String? ?? 'Sinh viên $cleanMsv';
       final slots = (existingStudent['slots'] as List<dynamic>?)?.cast<Map<String, dynamic>>() ?? [];
+      final Map<int, SchoolWeekSchedule> fallbackSchedules = {};
+      for (int w = 1; w <= 20; w++) {
+        fallbackSchedules[w] = TTNDatabase.getStudentSchoolWeekSchedule(cleanMsv, w);
+      }
       final result = TTNPortalFetchResult(
         success: true,
         msv: cleanMsv,
         fullName: name,
         slots: slots,
         totalLessons: slots.length,
+        weekSchedules: fallbackSchedules,
       );
       _cachedResults[cleanMsv] = result;
       return result;
@@ -151,18 +205,18 @@ class TTNPortalService {
   }
 
   /// Phân giải HTML trả về từ `https://www.ttn.edu.vn/libraries/tnu/tkbieusinhvien.php`
+  /// Áp dụng thuật toán bóc tách chuẩn 100% khớp studentSyncService.js
   static TTNPortalFetchResult parsePortalHtml(String msv, String html) {
     if (html.trim().isEmpty) {
       return TTNPortalFetchResult.failed(msv, 'Dữ liệu web trả về rỗng');
     }
 
     // 1. Trích xuất họ tên sinh viên
-    // Cú pháp web trường: Mã SV: <b>24103035</b> - Họ tên: <b>Trần Thị Thu Hiền</b><br/>
     final nameRegex = RegExp(r'Họ\s*tên:\s*<b>(.*?)</b>', caseSensitive: false);
     final nameMatch = nameRegex.firstMatch(html);
-    String fullName = nameMatch?.group(1)?.trim() ?? '';
+    String rawName = nameMatch?.group(1)?.trim() ?? '';
+    String fullName = rawName.replaceAll(RegExp(r'\(trạng thái.*?\)', caseSensitive: false), '').trim();
 
-    // Nếu không tìm thấy tên và không có bảng nào thì mã sinh viên không hợp lệ
     if (fullName.isEmpty && !html.contains('<table>')) {
       return TTNPortalFetchResult.failed(msv, 'Mã sinh viên $msv không tồn tại trên web trường');
     }
@@ -171,14 +225,13 @@ class TTNPortalService {
       fullName = 'Sinh viên $msv';
     }
 
-    // 2. Trích xuất từng khối tuần
-    // Cú pháp web trường: <p>Từ ngày 02/11/2026 đến ngày 08/11/2026</p><table>...</table>
-    final weekBlockRegex = RegExp(
-      r'<p>\s*Từ\s*ngày\s*(\d{1,2}/\d{1,2}/\d{4})\s*đến\s*ngày\s*(\d{1,2}/\d{1,2}/\d{4})\s*</p>\s*<table>([\s\S]*?)</table>',
+    // 2. Tách từng khối tuần dựa trên pattern "Từ ngày DD/MM/YYYY đến ngày DD/MM/YYYY"
+    final weekSplitRegex = RegExp(
+      r'(?:<p[^>]*>)?\s*(Từ\s*ngày\s*(\d{1,2}/\d{1,2}/\d{4})\s*đến\s*ngày\s*(\d{1,2}/\d{1,2}/\d{4}))\s*(?:</p>)?',
       caseSensitive: false,
     );
 
-    final matches = weekBlockRegex.allMatches(html);
+    final weekMatches = weekSplitRegex.allMatches(html).toList();
     final Map<int, SchoolWeekSchedule> weekSchedules = {};
     final List<Map<String, dynamic>> rawCollectedSlots = [];
 
@@ -193,20 +246,22 @@ class TTNPortalService {
       const Color(0xFFFEF3C7), // Vàng hổ phách
     ];
 
-    for (final match in matches) {
-      final startStr = match.group(1)!;
-      final endStr = match.group(2)!;
-      final tableContent = match.group(3)!;
+    for (int wIdx = 0; wIdx < weekMatches.length; wIdx++) {
+      final wm = weekMatches[wIdx];
+      final startStr = wm.group(2)!;
+      final endStr = wm.group(3)!;
 
       final startDate = _parseDate(startStr);
       final endDate = _parseDate(endStr);
-
-      // Tính số tuần học
       final weekNumber = AcademicDateEngine.defaultInstance.getCurrentWeek(startDate);
 
-      // Phân giải các dòng trong bảng: Header (Thứ 2..CN), Sáng, Chiều, Tối
-      final rowRegex = RegExp(r'<tr>([\s\S]*?)</tr>', caseSensitive: false);
-      final rowMatches = rowRegex.allMatches(tableContent).toList();
+      // Cắt đoạn HTML tương ứng với bảng của tuần này
+      final blockStart = wm.end;
+      final blockEnd = (wIdx + 1 < weekMatches.length) ? weekMatches[wIdx + 1].start : html.length;
+      final blockHtml = html.substring(blockStart, blockEnd);
+
+      final tableMatch = RegExp(r'<table[^>]*>([\s\S]*?)</table>', caseSensitive: false).firstMatch(blockHtml);
+      final tableContent = tableMatch != null ? tableMatch.group(1)! : '';
 
       final Map<String, Map<int, List<ScheduleLessonItem>>> grid = {
         'Sáng': {for (int d = 2; d <= 8; d++) d: []},
@@ -214,95 +269,120 @@ class TTNPortalService {
         'Tối': {for (int d = 2; d <= 8; d++) d: []},
       };
 
-      for (final rMatch in rowMatches) {
-        final rowHtml = rMatch.group(1)!;
-        final tdRegex = RegExp(r'<td>([\s\S]*?)</td>', caseSensitive: false);
-        final tdMatches = tdRegex.allMatches(rowHtml).toList();
-
-        if (tdMatches.isEmpty) continue;
-
-        // Cột 0: Tên buổi ('Sáng', 'Chiều', 'Tối')
-        final sessionRaw = tdMatches[0].group(1)!.trim();
-        String session = 'Sáng';
-        if (sessionRaw.contains('Chiều')) {
-          session = 'Chiều';
-        } else if (sessionRaw.contains('Tối')) {
-          session = 'Tối';
+      if (tableContent.isNotEmpty) {
+        // Lấy headers từ dòng đầu tiên (Thứ 2 09/11, Thứ 3 10/11, ..., CN 15/11)
+        final thMatches = RegExp(r'<th[^>]*>([\s\S]*?)</th>', caseSensitive: false).allMatches(tableContent).toList();
+        final List<String> headers = [];
+        if (thMatches.length > 1) {
+          for (int h = 1; h < thMatches.length; h++) {
+            final rawTh = thMatches[h]
+                .group(1)!
+                .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), ' ')
+                .replaceAll(RegExp(r'<[^>]+>'), '')
+                .replaceAll(RegExp(r'\s+'), ' ')
+                .trim();
+            headers.add(rawTh);
+          }
         }
 
-        // Cột 1 đến 7: Thứ 2 (2) đến Chủ Nhật (8)
-        for (int i = 1; i < tdMatches.length && i <= 7; i++) {
-          final dayOfWeek = i + 1; // 1 -> T2 (2), 2 -> T3 (3), ..., 7 -> CN (8)
-          final cellHtml = tdMatches[i].group(1)!.trim();
-          if (cellHtml.isEmpty) continue;
+        // Lấy các dòng dữ liệu <tr>
+        final trMatches = RegExp(r'<tr[^>]*>([\s\S]*?)</tr>', caseSensitive: false).allMatches(tableContent).toList();
+        for (int r = 1; r < trMatches.length; r++) {
+          final rowHtml = trMatches[r].group(1)!;
+          final tdMatches = RegExp(r'<td[^>]*>([\s\S]*?)</td>', caseSensitive: false).allMatches(rowHtml).toList();
+          if (tdMatches.isEmpty) continue;
 
-          // Trong một ô có thể có một hoặc nhiều học phần, bắt đầu bằng "HP:"
-          final hpSections = cellHtml.split(RegExp(r'(?=HP:)'));
+          final buoiRaw = tdMatches[0].group(1)!.replaceAll(RegExp(r'<[^>]+>'), '').trim();
+          String session = 'Sáng';
+          if (buoiRaw.contains('Chiều')) {
+            session = 'Chiều';
+          } else if (buoiRaw.contains('Tối')) {
+            session = 'Tối';
+          }
 
-          for (final section in hpSections) {
-            final trimmedSection = section.trim();
-            if (!trimmedSection.startsWith('HP:')) continue;
+          for (int colIdx = 1; colIdx < tdMatches.length && colIdx <= 7; colIdx++) {
+            final cellHtml = tdMatches[colIdx].group(1)!.trim();
+            if (!cellHtml.contains('HP:')) continue;
 
-            // 1. Tên học phần & tiết học
-            // Mẫu: HP: Khởi nghiệp (1-4)<br/>
-            // Hoặc: HP: TH(1):CS VL cho TH (1-4)<br/>
-            String courseName = '';
-            String period = session == 'Sáng' ? '1-4' : (session == 'Chiều' ? '7-10' : '11-12');
+            // Xác định ngày trong tuần
+            final dayHeader = (colIdx - 1 < headers.length) ? headers[colIdx - 1] : 'Thứ ${colIdx + 1}';
+            int dayOfWeek = colIdx + 1; // 1 -> T2 (2), ..., 7 -> CN (8)
+            if (dayHeader.toUpperCase().contains('CN') || dayHeader.toLowerCase().contains('chủ nhật')) {
+              dayOfWeek = 8;
+            } else {
+              final dm = RegExp(r'Thứ\s*(\d+)', caseSensitive: false).firstMatch(dayHeader);
+              if (dm != null) dayOfWeek = int.tryParse(dm.group(1)!) ?? (colIdx + 1);
+            }
 
-            final hpMatch = RegExp(r'HP:\s*([\s\S]*?)(?:<br|$)').firstMatch(trimmedSection);
-            if (hpMatch != null) {
-              final rawHpText = hpMatch.group(1)!.trim();
-              // Tìm nhóm tiết (X-Y) ở cuối tên môn
-              final periodMatch = RegExp(r'\(([\d]{1,2}\s*[\-–]\s*[\d]{1,2})\)$').firstMatch(rawHpText);
-              if (periodMatch != null) {
-                period = periodMatch.group(1)!.replaceAll('–', '-').trim();
-                courseName = rawHpText.substring(0, periodMatch.start).trim();
-              } else {
-                courseName = rawHpText;
+            // Tách các dòng theo <br> giống studentSyncService.js
+            final lines = cellHtml.split(RegExp(r'<br\s*/?>', caseSensitive: false));
+            String curHp = '';
+            String curTiet = '';
+            String curPhong = '';
+            String curGv = '';
+            String? curPm;
+
+            void pushCurrentLesson() {
+              if (curHp.isEmpty) return;
+              final lessonPeriod = curTiet.isNotEmpty
+                  ? curTiet
+                  : (session == 'Sáng' ? '1-4' : (session == 'Chiều' ? '7-10' : '11-12'));
+              final color = colors[curHp.hashCode.abs() % colors.length];
+
+              final lessonItem = ScheduleLessonItem(
+                courseName: curHp,
+                room: curPhong.isNotEmpty ? curPhong : 'Chưa xếp',
+                lecturer: curGv.isNotEmpty ? curGv : 'Giảng viên',
+                periodString: lessonPeriod,
+                badgeColor: color,
+                rawTitle: curHp,
+                onlineMeeting: curPm,
+              );
+
+              grid[session]![dayOfWeek]!.add(lessonItem);
+
+              rawCollectedSlots.add({
+                'weekNumber': weekNumber,
+                'dayIndex': dayOfWeek,
+                'courseName': curHp,
+                'rawTitle': curHp,
+                'period': lessonPeriod,
+                'room': curPhong.isNotEmpty ? curPhong : 'Chưa xếp',
+                'lecturer': curGv.isNotEmpty ? curGv : 'Giảng viên',
+                'session': session,
+                'color': color.toARGB32(),
+                'onlineMeeting': curPm,
+              });
+
+              curHp = '';
+              curTiet = '';
+              curPhong = '';
+              curGv = '';
+              curPm = null;
+            }
+
+            for (final rawLine in lines) {
+              final line = rawLine.replaceAll(RegExp(r'<[^>]+>'), '').trim();
+              if (line.isEmpty) continue;
+
+              if (line.startsWith('HP:')) {
+                pushCurrentLesson();
+                final hpMatch = RegExp(r'HP:\s*(.*?)\s*\(([\d\s-]+)\)').firstMatch(line);
+                if (hpMatch != null) {
+                  curHp = hpMatch.group(1)!.trim();
+                  curTiet = hpMatch.group(2)!.trim();
+                } else {
+                  curHp = line.replaceFirst(RegExp(r'^HP:\s*'), '').trim();
+                }
+              } else if (line.startsWith('GV:')) {
+                curGv = line.replaceFirst(RegExp(r'^GV:\s*'), '').trim();
+              } else if (line.startsWith('Phòng:')) {
+                curPhong = line.replaceFirst(RegExp(r'^Phòng:\s*'), '').trim();
+              } else if (line.startsWith('PM:')) {
+                curPm = line.replaceFirst(RegExp(r'^PM:\s*'), '').trim();
               }
             }
-
-            if (courseName.isEmpty) courseName = 'Môn học';
-
-            // 2. Giảng viên
-            String? lecturer;
-            final gvMatch = RegExp(r'GV:\s*([^<]+)').firstMatch(trimmedSection);
-            if (gvMatch != null) {
-              lecturer = gvMatch.group(1)!.trim();
-            }
-
-            // 3. Phòng học
-            String room = '';
-            final roomMatch = RegExp(r'Phòng:\s*([^<]+)').firstMatch(trimmedSection);
-            if (roomMatch != null) {
-              room = roomMatch.group(1)!.trim();
-            }
-
-            final color = colors[courseName.hashCode.abs() % colors.length];
-
-            final lesson = ScheduleLessonItem(
-              courseName: courseName,
-              room: room,
-              lecturer: lecturer,
-              periodString: period,
-              badgeColor: color,
-              rawTitle: courseName,
-            );
-
-            grid[session]![dayOfWeek]!.add(lesson);
-
-            // Lưu lại slot tổng quát
-            rawCollectedSlots.add({
-              'weekNumber': weekNumber,
-              'dayIndex': dayOfWeek,
-              'courseName': courseName,
-              'rawTitle': courseName,
-              'period': period,
-              'room': room,
-              'lecturer': lecturer ?? '',
-              'session': session,
-              'color': color.toARGB32(),
-            });
+            pushCurrentLesson();
           }
         }
       }
@@ -313,7 +393,6 @@ class TTNPortalService {
         endDate: endDate,
         grid: grid,
       );
-
       weekSchedules[weekNumber] = weekSchedule;
     }
 

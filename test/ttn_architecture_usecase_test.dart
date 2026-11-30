@@ -112,8 +112,8 @@ void main() {
   });
 
   group('TTNDatabase - Lịch học & Lịch thi động chuẩn xác cho mọi mã sinh viên', () {
-    test('Sinh viên 23103035 (Mai Đàm Thế Kiên) khớp 100% ảnh thời khóa biểu Cổng TTN (9 buổi học)', () {
-      final rows = TTNDatabase.getStudentTimetableRows('23103035');
+    test('Sinh viên 23103035 (Mai Đàm Thế Kiên) khớp 100% ảnh thời khóa biểu Cổng TTN (9 buổi học tuần 14)', () {
+      final rows = TTNDatabase.getStudentTimetableRows('23103035', null, null, 14);
       expect(rows.length, equals(9));
 
       // Kiểm tra có đầy đủ các môn học thực tế
@@ -189,9 +189,9 @@ void main() {
       expect(exam['phong1'], isEmpty);
     });
 
-    test('Điểm TBCTL (GPA) Mai Đàm Thế Kiên chuẩn 100% Cổng TTN (2.17)', () {
+    test('Điểm TBCTL (GPA) Mai Đàm Thế Kiên chuẩn 100% Phần mềm ĐKHP TTN (2.19)', () {
       final gpa = TTNDatabase.calculateGpaForStudent('23103035');
-      expect(gpa, equals(2.17));
+      expect(gpa, equals(2.19));
     });
   });
 }

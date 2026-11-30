@@ -4,6 +4,7 @@ import 'package:provider/provider.dart' as legacy_provider;
 import 'providers/planner_provider.dart';
 import 'ui/theme/app_theme.dart';
 import 'ui/screens/uniplan_mobile_app_screen.dart';
+import 'ui/screens/auth_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -32,7 +33,16 @@ class UniPlanApp extends StatelessWidget {
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
         themeMode: ThemeMode.light,
-        home: const UniPlanMobileAppScreen(),
+        home: legacy_provider.Consumer<PlannerProvider>(
+          builder: (context, planner, _) {
+            if (!planner.isAuthenticated) {
+              return const AuthScreen();
+            }
+            return UniPlanMobileAppScreen(
+              studentId: planner.profile.studentId.isNotEmpty ? planner.profile.studentId : null,
+            );
+          },
+        ),
       ),
     );
   }

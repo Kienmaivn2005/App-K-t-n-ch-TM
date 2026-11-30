@@ -4,14 +4,15 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../../domain/models/school_week_schedule.dart';
 import '../../domain/models/student_deadline_task.dart';
-import '../../models/course.dart';
 import '../../providers/planner_provider.dart';
 import '../../services/academic_calendar_utils.dart';
 import '../../services/period_time_config.dart';
 import '../../services/ical_export_service.dart';
+import '../../services/download_service.dart';
 import '../../services/ttn_database.dart';
 import '../../services/ttn_portal_service.dart';
-import '../../presentation/screens/course_selection_screen.dart';
+import '../../services/ttn_grades_service.dart';
+import '../../services/storage_service.dart';
 
 /// Chế độ hiển thị của ứng dụng UniPlan Mobile
 enum UniPlanDisplayMode {
@@ -52,13 +53,127 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
   int _timetableMode = 0; // 0: Lưới tuần, 1: Chi tiết theo ngày
   int _timetableSelectedDay = 3; // Ngày đang chọn trong xem chi tiết theo ngày
   int _selectedWeekNumber = 14; // Tuần đang chọn (hỗ trợ chuyển mọi tuần trong học kỳ)
+  String _selectedSemester = 'Học kỳ 1 (2026-2027)'; // Học kỳ đang chọn
 
-  // Trạng thái màn hình Đăng ký học phần
-  int _registrationSubTab = 0; // 0: Môn đã chọn, 1: Học phần mở ĐK, 2: Xem trước TKB & AI
-  final Set<String> _selectedCourseIds = {'ktpm', 'ttnt', 'theduc'};
+  // Trạng thái màn hình Đăng ký học phần (Khớp 100% Giao diện Đăng ký Tín chỉ TTN & E-learning)
+  late List<Map<String, dynamic>> _availableRegistrationCourses;
+  late List<Map<String, dynamic>> _registeredCourses;
   String _searchRegistrationText = '';
-  String _selectedSemester = 'Học kỳ 1 (2026-2027)';
+  bool? _filterOnlySelected; // null: tất cả, true: chỉ môn đã chọn, false: chỉ môn chưa chọn
+  int _registrationTabMode = 0; // 0: Đăng ký thẻ (Ảnh 1 & Ảnh 2), 1: Bảng Cổng ĐT (t3.png), 2: Học phần đã ĐK (t4.png)
   final NumberFormat _currencyFmt = NumberFormat('#,###', 'vi_VN');
+
+  // Trạng thái màn hình Bảng điểm & Kết quả học tập (Chuẩn Smart_Campus API)
+  StudentGradesResult? _gradesResult;
+  bool _isLoadingGrades = false;
+  String _selectedGradeSemester = 'Tất cả';
+  String _searchGradeText = '';
+
+  double get _totalRegisteredCredits {
+    return _registeredCourses.fold<double>(
+      0.0,
+      (sum, c) => sum + ((c['credits'] as num?)?.toDouble() ?? 0.0),
+    );
+  }
+
+  bool _isCourseRegistered(String code) {
+    return _registeredCourses.any((c) => c['code'] == code);
+  }
+
+  void _toggleCourseRegistration(Map<String, dynamic> course) {
+    setState(() {
+      final code = course['code'] as String;
+      final existingIndex = _registeredCourses.indexWhere((c) => c['code'] == code);
+      ScaffoldMessenger.of(context).clearSnackBars();
+      if (existingIndex != -1) {
+        final removed = _registeredCourses.removeAt(existingIndex);
+        TTNDatabase.deleteCustomTimetableEventsForCourse(_activeStudentId, code);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Đã bỏ chọn: ${removed['name']} (${_registeredCourses.length} môn | ${_totalRegisteredCredits.toStringAsFixed(1)} TC)'),
+            duration: const Duration(seconds: 1),
+            backgroundColor: const Color(0xFF64748B),
+          ),
+        );
+      } else {
+        _registeredCourses.add(Map<String, dynamic>.from(course));
+        final slot = TTNDatabase.parseScheduleStringToSlot(
+          course['name'] as String? ?? 'Môn học',
+          course['schedule'] as String?,
+          room: course['room'] as String?,
+          lecturer: course['lecturer'] as String?,
+          courseCode: code,
+        );
+        if (slot != null) {
+          TTNDatabase.addCustomTimetableEvent(_activeStudentId, slot);
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('✓ Đã đăng ký môn: ${course['name']} (Tổng ${_registeredCourses.length} môn | ${_totalRegisteredCredits.toStringAsFixed(1)} TC)'),
+            duration: const Duration(seconds: 1),
+            backgroundColor: const Color(0xFF1D4ED8),
+          ),
+        );
+      }
+      StorageService.saveRegisteredCoursesForStudent(_activeStudentId, _registeredCourses);
+      StorageService.saveRegisteredCourses(_registeredCourses);
+    });
+  }
+
+  /// Nạp danh sách môn mở đăng ký & môn đã đăng ký khớp 100% phần mềm trường cho sinh viên đang chọn
+  void _loadCoursesForActiveStudent(String msv) {
+    final cleanMsv = msv.trim();
+    final defaultReg = TTNDatabase.getRegisteredCoursesForStudent(cleanMsv);
+    final defaultAvail = TTNDatabase.getAvailableRegistrationCoursesForStudent(cleanMsv);
+
+    _registeredCourses = List<Map<String, dynamic>>.from(defaultReg.map((m) => Map<String, dynamic>.from(m)));
+    _availableRegistrationCourses = List<Map<String, dynamic>>.from(defaultAvail.map((m) => Map<String, dynamic>.from(m)));
+
+    TTNDatabase.ensureCustomTimetableLoaded(cleanMsv).then((_) {
+      if (mounted && _activeStudentId == cleanMsv) {
+        setState(() {});
+      }
+    });
+
+    bool isInvalidMockCourse(Map<String, dynamic> c) {
+      final code = (c['code'] as String? ?? '').toUpperCase();
+      final name = (c['name'] as String? ?? '').toLowerCase();
+      final className = (c['className'] as String? ?? '').toLowerCase();
+      return code.startsWith('TH0') ||
+          code.startsWith('ML01') ||
+          className.contains('k68') ||
+          name.contains('đồ họa máy tính') ||
+          name.contains('phân tích yêu cầu');
+    }
+
+    StorageService.loadRegisteredCoursesForStudent(cleanMsv).then((savedReg) {
+      if (savedReg != null && savedReg.isNotEmpty && mounted && _activeStudentId == cleanMsv) {
+        final hasDummy = savedReg.any(isInvalidMockCourse);
+        if (!hasDummy) {
+          setState(() {
+            _registeredCourses = savedReg;
+          });
+        } else {
+          // Xóa cache rác cũ và lưu lại danh sách học phần chính thức chuẩn phần mềm trường
+          StorageService.saveRegisteredCoursesForStudent(cleanMsv, _registeredCourses);
+        }
+      }
+    });
+
+    StorageService.loadAvailableCoursesForStudent(cleanMsv).then((savedAvail) {
+      if (savedAvail != null && savedAvail.isNotEmpty && mounted && _activeStudentId == cleanMsv) {
+        final hasDummy = savedAvail.any(isInvalidMockCourse);
+        if (!hasDummy && savedAvail.length >= 20) {
+          setState(() {
+            _availableRegistrationCourses = savedAvail;
+          });
+        } else {
+          // Xóa cache rác cũ và lưu lại danh sách học phần chính thức chuẩn phần mềm trường
+          StorageService.saveAvailableCoursesForStudent(cleanMsv, _availableRegistrationCourses);
+        }
+      }
+    });
+  }
 
   /// Nhận diện hôm nay là Thứ mấy theo quy chuẩn TTN (2: Thứ 2 ... 7: Thứ 7, 8: CN)
   int get _todayDayIndex => AcademicCalendarUtils.getDayOfWeekTTN();
@@ -78,20 +193,69 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
   /// Dải ngày đầy đủ của tuần (Ví dụ: "(19/10 - 25/10/2026)")
   String _getWeekRangeFullText(int weekNum) => '(${AcademicCalendarUtils.getWeekRangeFullText(weekNum)})';
 
+  /// Đồng bộ bảng điểm sinh viên trực tiếp từ Cổng đào tạo TTN
+  Future<void> _fetchStudentGrades(String msv, {bool forceReload = false}) async {
+    final cleanMsv = msv.trim();
+    if (cleanMsv.isEmpty) return;
+
+    setState(() {
+      _isLoadingGrades = true;
+    });
+
+    try {
+      final res = await TTNGradesService.fetchStudentGrades(cleanMsv, forceReload: forceReload);
+      if (mounted) {
+        setState(() {
+          _gradesResult = res;
+          _isLoadingGrades = false;
+          if (_gradesResult != null && !_gradesResult!.semesters.contains(_selectedGradeSemester)) {
+            _selectedGradeSemester = 'Tất cả';
+          }
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _isLoadingGrades = false;
+        });
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _currentNavIndex = widget.initialTab;
-    _activeStudentId = widget.studentId ?? '23103035';
+    final plannerMsv = context.read<PlannerProvider>().profile.studentId.trim();
+    _activeStudentId = (widget.studentId != null && widget.studentId!.trim().isNotEmpty)
+        ? widget.studentId!.trim()
+        : (plannerMsv.isNotEmpty ? plannerMsv : '23103035');
     final today = _todayDayIndex;
     _homeSelectedDay = today;
     _timetableSelectedDay = today;
     _selectedWeekNumber = _currentWeekNumber;
 
-    // Tự động đồng bộ thời khóa biểu trực tiếp từ Web TTN khi khởi động
+    // Khởi tạo Danh sách học phần mở đăng ký & đã đăng ký khớp 100% phần mềm trường cho mọi mã SV
+    _loadCoursesForActiveStudent(_activeStudentId);
+
+    // Tự động đồng bộ bảng điểm và thời khóa biểu trực tiếp từ Web TTN khi khởi động
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      _fetchStudentGrades(_activeStudentId);
       _fetchStudentTimetableFromWeb(_activeStudentId, showMessage: false);
     });
+  }
+
+  @override
+  void didUpdateWidget(UniPlanMobileAppScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.studentId != null && widget.studentId!.isNotEmpty && widget.studentId != oldWidget.studentId) {
+      setState(() {
+        _activeStudentId = widget.studentId!;
+        _loadCoursesForActiveStudent(_activeStudentId);
+      });
+      _fetchStudentGrades(_activeStudentId);
+      _fetchStudentTimetableFromWeb(_activeStudentId, showMessage: false);
+    }
   }
 
   /// Tự động lấy dữ liệu thời khóa biểu chính xác từ Web trường:
@@ -109,6 +273,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
       if (mounted) {
         setState(() {
           _activeStudentId = cleanMsv;
+          _loadCoursesForActiveStudent(cleanMsv);
           _isLoadingTimetable = false;
         });
 
@@ -126,6 +291,8 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
             cohort: cohort,
           ),
         );
+
+        _fetchStudentGrades(cleanMsv);
 
         if (showMessage) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -171,6 +338,12 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final planner = context.watch<PlannerProvider>();
+    if (planner.profile.studentId.isNotEmpty && _activeStudentId != planner.profile.studentId) {
+      _activeStudentId = planner.profile.studentId;
+      _loadCoursesForActiveStudent(_activeStudentId);
+    }
+
     return LayoutBuilder(
       builder: (context, constraints) {
         // Chế độ thuần App Mobile 100% (chuẩn iOS iPhone / iPad / điện thoại)
@@ -535,10 +708,8 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     return Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
-        top: false,
         child: Column(
           children: [
-            _buildStatusBar(),
 
             // Top Header: Avatar, UniPlan (cam gradient), Message & Bell Icon
             Padding(
@@ -590,6 +761,36 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                   // Icons: Tin nhắn & Chuông thông báo
                   Row(
                     children: [
+                      if (planner.isAdmin) ...[
+                        InkWell(
+                          onTap: () => _showAdminPanelModal(context),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            decoration: BoxDecoration(
+                              gradient: const LinearGradient(
+                                colors: [Color(0xFF7C3AED), Color(0xFFA855F7)],
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: const Color(0xFF7C3AED).withValues(alpha: 0.3),
+                                  blurRadius: 4,
+                                ),
+                              ],
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.admin_panel_settings, size: 13, color: Colors.white),
+                                SizedBox(width: 4),
+                                Text('ADMIN', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       IconButton(
                         icon: const Icon(Icons.chat_bubble_outline, size: 20, color: Color(0xFF334155)),
                         padding: EdgeInsets.zero,
@@ -1159,21 +1360,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
                             ),
-                            onPressed: () {
-                              final planner = context.read<PlannerProvider>();
-                              final ics = IcalExportService.generateIcsContent(
-                                planName: planner.activePlan.name,
-                                sections: planner.activePlan.selectedSections.values.toList(),
-                              );
-                              Clipboard.setData(ClipboardData(text: ics));
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('✅ Đã sao chép iCal để đồng bộ vào Google Calendar!'),
-                                  backgroundColor: Color(0xFF0F172A),
-                                  duration: Duration(seconds: 2),
-                                ),
-                              );
-                            },
+                            onPressed: () => _showSyncTimetableModal(context),
                           ),
                         ),
                       ],
@@ -1282,12 +1469,10 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     return Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
-        top: false,
         child: Stack(
           children: [
             Column(
               children: [
-                _buildStatusBar(),
                 if (_isLoadingTimetable)
                   const LinearProgressIndicator(
                     minHeight: 2.5,
@@ -1308,32 +1493,62 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  _timetableMode == 0 ? 'Thời khóa biểu tuần $_selectedWeekNumber' : 'THỜI KHÓA BIỂU',
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w900,
-                                    color: Color(0xFF0F172A),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _timetableMode == 0 ? 'Thời khóa biểu tuần $_selectedWeekNumber' : 'THỜI KHÓA BIỂU',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.w900,
+                                      color: Color(0xFF0F172A),
+                                    ),
                                   ),
-                                ),
-                                Text(
-                                  _timetableMode == 0 ? _getWeekRangeFullText(_selectedWeekNumber) : 'Học kỳ I - Năm học 2026-2027',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: Color(0xFF64748B),
-                                    fontWeight: FontWeight.w500,
+                                  Text(
+                                    _timetableMode == 0 ? _getWeekRangeFullText(_selectedWeekNumber) : 'Học kỳ I - Năm học 2026-2027',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      color: Color(0xFF64748B),
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
+                            const SizedBox(width: 8),
 
                             // Switch student chip + Nút làm mới từ Web trường
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
+                                if (planner.isAdmin) ...[
+                                  InkWell(
+                                    onTap: () => _showAdminPanelModal(context),
+                                    borderRadius: BorderRadius.circular(16),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFEDE9FE),
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(color: const Color(0xFFC4B5FD)),
+                                      ),
+                                      child: const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(Icons.admin_panel_settings, size: 13, color: Color(0xFF7C3AED)),
+                                          SizedBox(width: 3),
+                                          Text('ADMIN', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF7C3AED))),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
                                 InkWell(
                                   onTap: () => _showStudentSelectionSheet(context),
                                   borderRadius: BorderRadius.circular(16),
@@ -1556,7 +1771,96 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 8),
+                          // Thanh chuyển tuần nhanh 1 chạm & nút Hôm nay (khớp web)
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Row(
+                                children: [
+                                  InkWell(
+                                    onTap: _selectedWeekNumber > 1
+                                        ? () => setState(() => _selectedWeekNumber--)
+                                        : null,
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Container(
+                                      padding: const EdgeInsets.all(6),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFF1F5F9),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: const Color(0xFFCBD5E1)),
+                                      ),
+                                      child: Icon(
+                                        Icons.chevron_left,
+                                        size: 18,
+                                        color: _selectedWeekNumber > 1 ? const Color(0xFF1E293B) : const Color(0xFFCBD5E1),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  InkWell(
+                                    onTap: () => _showWeekSelectionSheet(context),
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFF8FAFC),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: const Color(0xFFCBD5E1)),
+                                      ),
+                                      child: Text(
+                                        'Tuần $_selectedWeekNumber (${_getWeekRangeText(_selectedWeekNumber)})',
+                                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF1E293B)),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  InkWell(
+                                    onTap: _selectedWeekNumber < 25
+                                        ? () => setState(() => _selectedWeekNumber++)
+                                        : null,
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Container(
+                                      padding: const EdgeInsets.all(6),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFF1F5F9),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: const Color(0xFFCBD5E1)),
+                                      ),
+                                      child: Icon(
+                                        Icons.chevron_right,
+                                        size: 18,
+                                        color: _selectedWeekNumber < 25 ? const Color(0xFF1E293B) : const Color(0xFFCBD5E1),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              InkWell(
+                                onTap: () {
+                                  setState(() {
+                                    _selectedWeekNumber = _currentWeekNumber;
+                                    _timetableSelectedDay = _todayDayIndex;
+                                  });
+                                },
+                                borderRadius: BorderRadius.circular(16),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: _selectedWeekNumber == _currentWeekNumber
+                                        ? const Color(0xFF0284C7)
+                                        : const Color(0xFFEA580C),
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  child: const Text(
+                                    'Hôm nay',
+                                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Colors.white),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
 
                           // Bảng lưới Thời Khóa Biểu (T2 - T7)
                           _buildTimetableGridWidget(allRows),
@@ -1590,16 +1894,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                                   ),
                                   icon: const Icon(Icons.sync, size: 16),
                                   label: const Text('Đồng bộ iCal', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
-                                  onPressed: () {
-                                    final ics = IcalExportService.generateIcsContent(
-                                      planName: planner.activePlan.name,
-                                      sections: planner.activePlan.selectedSections.values.toList(),
-                                    );
-                                    Clipboard.setData(ClipboardData(text: ics));
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(content: Text('✅ Đã sao chép iCal để đồng bộ vào Google Calendar!')),
-                                    );
-                                  },
+                                  onPressed: () => _showSyncTimetableModal(context),
                                 ),
                               ),
                             ],
@@ -1608,7 +1903,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                         ] else ...[
                           // Chế độ 2: Chi tiết theo ngày (Khớp 100% Ảnh 3 trên tay cầm điện thoại)
                           _buildTimetableDailyCardsView(),
-                          const SizedBox(height: 20),
+                          const SizedBox(height: 70),
                         ],
                       ],
                     ),
@@ -1621,28 +1916,27 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
             ),
 
             // Nút Thêm sự kiện (Màu cam tròn nổi bật ở góc dưới bên phải chuẩn ảnh)
-            if (_timetableMode == 0)
-              Positioned(
-                right: 18,
-                bottom: 66,
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFFEA580C),
-                    foregroundColor: Colors.white,
-                    elevation: 4,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-                  ),
-                  icon: const Icon(Icons.add, size: 16),
-                  label: const Text(
-                    'Thêm sự kiện',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-                  ),
-                  onPressed: () {
-                    _showAddEventDialog();
-                  },
+            Positioned(
+              right: 18,
+              bottom: 66,
+              child: ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFEA580C),
+                  foregroundColor: Colors.white,
+                  elevation: 4,
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
                 ),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text(
+                  'Thêm sự kiện',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                ),
+                onPressed: () {
+                  _showAddEventDialog();
+                },
               ),
+            ),
           ],
         ),
       ),
@@ -1654,7 +1948,21 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
   // Đồng bộ 100% với Lưới tuần thông qua SchoolWeekSchedule
   // ===========================================================================
   Widget _buildTimetableDailyCardsView() {
-    final weekSchedule = TTNDatabase.getStudentSchoolWeekSchedule(_activeStudentId, _selectedWeekNumber);
+    final planner = context.watch<PlannerProvider>();
+    final allRows = TTNDatabase.getStudentTimetableRows(
+      _activeStudentId,
+      planner.activePlan.selectedSections.values.toList(),
+      AcademicCalendarUtils.getMondayOfWeek(_selectedWeekNumber),
+      _selectedWeekNumber,
+    );
+    final monday = AcademicCalendarUtils.getMondayOfWeek(_selectedWeekNumber);
+    final sunday = monday.add(const Duration(days: 6));
+    final weekSchedule = SchoolWeekSchedule.fromRows(
+      weekNumber: _selectedWeekNumber,
+      startDate: monday,
+      endDate: sunday,
+      rows: allRows,
+    );
     final morningLessons = weekSchedule.getLessons('Sáng', _timetableSelectedDay);
     final afternoonLessons = weekSchedule.getLessons('Chiều', _timetableSelectedDay);
     final eveningLessons = weekSchedule.getLessons('Tối', _timetableSelectedDay);
@@ -1934,6 +2242,19 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                     'Sinh viên $_currentStudentName không có lịch học.',
                     style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
                   ),
+                  const SizedBox(height: 12),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF1D4ED8),
+                      foregroundColor: Colors.white,
+                      elevation: 1,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    ),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('Thêm lịch học vào ngày này', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: _showAddEventDialog,
+                  ),
                 ],
               ),
             ),
@@ -1956,17 +2277,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                 ),
                 icon: const Icon(Icons.sync, size: 16),
                 label: const Text('Đồng bộ Google Calendar', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
-                onPressed: () {
-                  final planner = context.read<PlannerProvider>();
-                  final ics = IcalExportService.generateIcsContent(
-                    planName: planner.activePlan.name,
-                    sections: planner.activePlan.selectedSections.values.toList(),
-                  );
-                  Clipboard.setData(ClipboardData(text: ics));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('✅ Đã sao chép lịch iCal để đồng bộ vào Google Calendar!')),
-                  );
-                },
+                onPressed: () => _showSyncTimetableModal(context),
               ),
             ),
             const SizedBox(width: 8),
@@ -1991,571 +2302,756 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  // Grid Thời khóa biểu chi tiết động theo từng mã sinh viên (Khớp 100% DOM Table Cổng TTN)
+  // ===========================================================================
+  // Grid Thời khóa biểu CHUẨN 100% CỔNG ĐÀO TẠO ĐH TÂY NGUYÊN (ttn.edu.vn)
+  // Khớp từng chi tiết: Ô chéo Thứ/Buổi, Nền xanh Navy, Viền xanh #0284C7,
+  // Hiển thị text HP:..., GV:..., Phòng:..., PM:... chuẩn xác tuyệt đối!
+  // ===========================================================================
   Widget _buildTimetableGridWidget(List<Map<String, dynamic>> allRows) {
-    final weekSchedule = TTNDatabase.getStudentSchoolWeekSchedule(_activeStudentId, _selectedWeekNumber);
+    final monday = AcademicCalendarUtils.getMondayOfWeek(_selectedWeekNumber);
+    final sunday = monday.add(const Duration(days: 6));
+    final weekSchedule = SchoolWeekSchedule.fromRows(
+      weekNumber: _selectedWeekNumber,
+      startDate: monday,
+      endDate: sunday,
+      rows: allRows,
+    );
 
-    // Map theo từng thứ (2 -> 8): Sáng, Chiều, Tối
-    Widget? getSlotChip(int day, String session) {
-      final lessons = weekSchedule.getLessons(session, day);
-      if (lessons.isEmpty) return null;
-      final lesson = lessons.first;
+    const firstColWidth = 52.0;
+    const borderColor = Color(0xFF0284C7); // Màu viền xanh Cổng TTN
+
+    final daysHeader = [
+      ('Thứ 2', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 2))),
+      ('Thứ 3', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 3))),
+      ('Thứ 4', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 4))),
+      ('Thứ 5', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 5))),
+      ('Thứ 6', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 6))),
+      ('Thứ 7', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 7))),
+      ('CN', AcademicCalendarUtils.formatDayMonth(AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, 8))),
+    ];
+
+    Widget buildWebCellContent(ScheduleLessonItem lesson, String session, int day) {
       final name = lesson.courseName;
       final room = lesson.room;
+      final lecturer = lesson.lecturer ?? '';
+      final period = lesson.periodString;
+      final onlineMeeting = lesson.onlineMeeting;
 
-      // Rút gọn và ngắt dòng chuẩn xác 100% khớp ảnh Cổng TTN
-      String shortName = name;
-      if (shortName.startsWith('HP: ')) shortName = shortName.substring(4);
-      if (shortName.contains('(')) shortName = shortName.split('(').first.trim();
-
-      String formattedTitle = shortName;
-      List<Color> cSet = [const Color(0xFFF1F5F9), const Color(0xFF334155)];
-
-      if (shortName.contains('LS Đảng')) {
-        formattedTitle = 'LS Đảng CS\nVN';
-        cSet = [const Color(0xFFF3E8FF), const Color(0xFF9333EA)]; // Tím
-      } else if (shortName.contains('Tâm lý học')) {
-        formattedTitle = 'Tâm lý học\nđại cương';
-        cSet = [const Color(0xFFFFEDD5), const Color(0xFFEA580C)]; // Cam
-      } else if (shortName.contains('di động')) {
-        formattedTitle = 'Lập trình di\nđộng';
-        cSet = [const Color(0xFFE0F2FE), const Color(0xFF0284C7)]; // Xanh lam
-      } else if (shortName.contains('VĐ HĐ') || shortName.contains('hiện đại')) {
-        formattedTitle = 'Những VĐ HĐ\ncủa CNTT';
-        cSet = [const Color(0xFFE0F7FA), const Color(0xFF0097A7)]; // Cyan
-      } else if (shortName.contains('An toàn')) {
-        formattedTitle = 'An toàn\nthông tin';
-        cSet = [const Color(0xFFFFE4E6), const Color(0xFFE11D48)]; // Hồng/Đỏ
-      } else if (shortName.contains('QTM') || shortName.contains('Windows')) {
-        formattedTitle = 'QTM trên MT\nWindows';
-        cSet = [const Color(0xFFE0F7FA), const Color(0xFF0097A7)]; // Cyan
-      } else if (shortName.contains('Thương mại')) {
-        formattedTitle = 'Thương mại\nđiện tử';
-        cSet = [const Color(0xFFDCFCE7), const Color(0xFF16A34A)]; // Xanh lá
-      } else if (shortName.contains('đa nền')) {
-        formattedTitle = 'CN trình đa\nnền';
-        cSet = [const Color(0xFFF3E8FF), const Color(0xFF9333EA)]; // Tím
-      } else {
-        final colors = [
-          [const Color(0xFFFFEDD5), const Color(0xFFEA580C)],
-          [const Color(0xFFEDE9FE), const Color(0xFF7C3AED)],
-          [const Color(0xFFDCFCE7), const Color(0xFF16A34A)],
-          [const Color(0xFFE0F2FE), const Color(0xFF0284C7)],
-        ];
-        cSet = colors[name.hashCode.abs() % colors.length];
+      String displayHp = name;
+      if (!displayHp.startsWith('HP:')) {
+        displayHp = 'HP: $displayHp';
+      }
+      if (!displayHp.contains('(') && period.isNotEmpty) {
+        displayHp = '$displayHp ($period)';
       }
 
       return InkWell(
         onTap: () => _showLessonDetailModal(lesson, session, day),
-        borderRadius: BorderRadius.circular(4),
-        child: _buildSubjectChip(
-          '$formattedTitle\nP.$room',
-          cSet[0],
-          cSet[1],
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                displayHp,
+                style: const TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFF0F172A),
+                  height: 1.25,
+                ),
+              ),
+              if (lecturer.isNotEmpty) ...[
+                const SizedBox(height: 1.5),
+                Text(
+                  'GV: $lecturer',
+                  style: const TextStyle(
+                    fontSize: 9,
+                    color: Color(0xFF1E3A8A),
+                    height: 1.2,
+                  ),
+                ),
+              ],
+              if (room.isNotEmpty) ...[
+                const SizedBox(height: 1.5),
+                Text(
+                  'Phòng: $room',
+                  style: const TextStyle(
+                    fontSize: 9,
+                    color: Color(0xFF475569),
+                    height: 1.2,
+                  ),
+                ),
+              ],
+              if (onlineMeeting != null && onlineMeeting.isNotEmpty) ...[
+                const SizedBox(height: 1.5),
+                Text(
+                  'PM: $onlineMeeting',
+                  style: const TextStyle(
+                    fontSize: 8.5,
+                    color: Color(0xFF7C3AED),
+                    height: 1.2,
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       );
     }
 
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: const Color(0xFFCBD5E1)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.03),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
+    Widget buildWebCell(int day, String session) {
+      final lessons = weekSchedule.getLessons(session, day);
+      if (lessons.isEmpty) return const SizedBox.shrink();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          // Banner Tiêu đề tuần Cổng Đào Tạo: "Từ ngày dd/MM/yyyy đến ngày dd/MM/yyyy"
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 10),
-            decoration: const BoxDecoration(
-              color: Color(0xFFEFF6FF),
-              borderRadius: BorderRadius.vertical(top: Radius.circular(8)),
-              border: Border(bottom: BorderSide(color: Color(0xFFBFDBFE))),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const Icon(Icons.calendar_month, size: 14, color: Color(0xFF1D4ED8)),
-                const SizedBox(width: 6),
-                Text(
-                  weekSchedule.weekTitle,
+          for (int i = 0; i < lessons.length; i++) ...[
+            if (i > 0) const Divider(height: 1, color: borderColor),
+            buildWebCellContent(lessons[i], session, day),
+          ],
+        ],
+      );
+    }
+
+    Widget buildSessionRow({
+      required String sessionName,
+      required Color bgColor,
+      required double minHeight,
+      required double dayColWidth,
+    }) {
+      return Container(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: borderColor, width: 1)),
+        ),
+        child: IntrinsicHeight(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Cột 0: Tên buổi (Sáng, Chiều, Tối)
+              Container(
+                width: firstColWidth,
+                constraints: BoxConstraints(minHeight: minHeight),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: bgColor,
+                  border: const Border(right: BorderSide(color: borderColor, width: 1)),
+                ),
+                child: Text(
+                  sessionName,
                   style: const TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 11,
                     fontWeight: FontWeight.bold,
-                    color: Color(0xFF1E40AF),
+                    color: Color(0xFF0F172A),
                   ),
                 ),
-              ],
-            ),
-          ),
-
-          // Header cột: Tiết | T2 | T3 | T4 | T5 | T6 | T7 | CN (kèm ngày)
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            decoration: const BoxDecoration(
-              color: Color(0xFFF8FAFC),
-              border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
-            ),
-            child: Row(
-              children: [
-                const SizedBox(
-                  width: 44,
-                  child: Text('Tiết', textAlign: TextAlign.center, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF64748B))),
-                ),
-                ...[2, 3, 4, 5, 6, 7, 8].map((day) {
-                  final dayDate = AcademicCalendarUtils.getDateOfDay(_selectedWeekNumber, day);
-                  final dateStr = AcademicCalendarUtils.formatDayMonth(dayDate);
-                  final label = day == 8 ? 'CN' : 'T$day';
-                  final isToday = _selectedWeekNumber == _currentWeekNumber && _todayDayIndex == day;
-
-                  return Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          label,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                            color: isToday ? const Color(0xFF1D4ED8) : const Color(0xFF1E293B),
-                          ),
-                        ),
-                        Text(
-                          dateStr,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: isToday ? FontWeight.bold : FontWeight.normal,
-                            color: isToday ? const Color(0xFF1D4ED8) : const Color(0xFF64748B),
-                          ),
-                        ),
-                      ],
+              ),
+              // 7 Cột các ngày trong tuần (2 -> 8)
+              ...[2, 3, 4, 5, 6, 7, 8].map((day) {
+                final isLast = day == 8;
+                final cellWidget = buildWebCell(day, sessionName);
+                return SizedBox(
+                  width: dayColWidth,
+                  child: Container(
+                    constraints: BoxConstraints(minHeight: minHeight),
+                    decoration: BoxDecoration(
+                      color: bgColor,
+                      border: Border(
+                        right: isLast ? BorderSide.none : const BorderSide(color: borderColor, width: 1),
+                      ),
                     ),
-                  );
-                }),
-              ],
-            ),
-          ),
-
-          // Cấu trúc 3 hàng cố định: Sáng, Chiều, Tối
-          // 1. Nhãn "Sáng" & Tiết 1-4
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            color: const Color(0xFFF1F5F9),
-            child: const Text('Sáng', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF475569))),
-          ),
-          _buildGridRow(
-            periodLabel: '1-4',
-            height: 62,
-            cells: [2, 3, 4, 5, 6, 7, 8].map((d) => getSlotChip(d, 'Sáng')).toList(),
-          ),
-          const Divider(height: 1, color: Color(0xFFE2E8F0)),
-
-          // 2. Nhãn "Chiều" & Tiết 7-10
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            color: const Color(0xFFF1F5F9),
-            child: const Text('Chiều', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF475569))),
-          ),
-          _buildGridRow(
-            periodLabel: '7-10',
-            height: 62,
-            cells: [2, 3, 4, 5, 6, 7, 8].map((d) => getSlotChip(d, 'Chiều')).toList(),
-          ),
-          const Divider(height: 1, color: Color(0xFFE2E8F0)),
-
-          // 3. Nhãn "Tối" & Tiết 11-12
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            color: const Color(0xFFF1F5F9),
-            child: const Text('Tối', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF475569))),
-          ),
-          _buildGridRow(
-            periodLabel: '11-12',
-            height: 38,
-            cells: [2, 3, 4, 5, 6, 7, 8].map((d) => getSlotChip(d, 'Tối')).toList(),
-          ),
-          const Divider(height: 1, color: Color(0xFFE2E8F0)),
-
-          // Thông báo nếu tuần trống (Hết môn / Nghỉ thi)
-          if (weekSchedule.isEmptyWeek)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-              color: const Color(0xFFFFFBEB),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.info_outline, size: 14, color: Color(0xFFD97706)),
-                  const SizedBox(width: 6),
-                  Text(
-                    'Tuần $_selectedWeekNumber không có lịch học (Hết môn / Nghỉ thi theo cổng ttn.edu.vn)',
-                    style: const TextStyle(fontSize: 10.5, color: Color(0xFFB45309), fontStyle: FontStyle.italic),
+                    child: cellWidget,
                   ),
-                ],
-              ),
-            ),
-
-          // Footer thông tin sinh viên & số buổi học
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 10),
-            color: const Color(0xFFF8FAFC),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  'Mã SV: $_activeStudentId • $_currentStudentName',
-                  style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Color(0xFF475569)),
-                ),
-                Text(
-                  weekSchedule.isEmptyWeek
-                      ? 'Tuần trống (0 buổi)'
-                      : '${weekSchedule.totalLessonsCount} buổi học trong tuần',
-                  style: TextStyle(
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.bold,
-                    color: weekSchedule.isEmptyWeek ? const Color(0xFFD97706) : const Color(0xFF1D4ED8),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildGridRow({
-    required String periodLabel,
-    required double height,
-    required List<Widget?> cells,
-  }) {
-    return SizedBox(
-      height: height,
-      child: Row(
-        children: [
-          SizedBox(
-            width: 44,
-            child: Center(
-              child: Text(
-                periodLabel,
-                style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: Color(0xFF64748B)),
-              ),
-            ),
-          ),
-          ...cells.map((c) => Expanded(
-                child: Container(
-                  height: double.infinity,
-                  decoration: const BoxDecoration(
-                    border: Border(left: BorderSide(color: Color(0xFFF1F5F9))),
-                  ),
-                  child: c ?? const SizedBox.shrink(),
-                ),
-              )),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSubjectChip(String name, Color bg, Color textCol) {
-    return Container(
-      margin: const EdgeInsets.all(2),
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(4),
-      ),
-      child: Center(
-        child: Text(
-          name,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontSize: 9,
-            fontWeight: FontWeight.bold,
-            color: textCol,
-            height: 1.15,
+                );
+              }),
+            ],
           ),
         ),
-      ),
-    );
-  }
+      );
+    }
 
-  // ===========================================================================
-  // MÀN HÌNH 3: ĐĂNG KÝ HỌC PHẦN (Tích hợp Đầy Đủ Chức Năng Đăng Ký Trực Tuyến)
-  // ===========================================================================
-  Widget _buildRegistrationPhoneScreen({bool allowNav = false}) {
-    final planner = context.watch<PlannerProvider>();
-    final selectedSections = planner.activePlan.selectedSections.values.toList();
-    final totalCredits = planner.totalCredits > 0 ? planner.totalCredits : _calculateSelectedCredits();
+    final morningHasLessons = [2, 3, 4, 5, 6, 7, 8].any((d) => weekSchedule.getLessons('Sáng', d).isNotEmpty);
+    final afternoonHasLessons = [2, 3, 4, 5, 6, 7, 8].any((d) => weekSchedule.getLessons('Chiều', d).isNotEmpty);
+    final eveningHasLessons = [2, 3, 4, 5, 6, 7, 8].any((d) => weekSchedule.getLessons('Tối', d).isNotEmpty);
 
-    return Scaffold(
-      backgroundColor: Colors.white,
-      body: SafeArea(
-        top: false,
-        child: Column(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availableWidth = constraints.maxWidth;
+        // Trừ chính xác 2.0px độ dày viền ngoài (Border.all width 1 trái + phải)
+        // Dùng floorToDouble() để triệt tiêu hoàn toàn sai số số thực, chống tràn màn hình (yellow overflow stripes)
+        final dayColWidth = ((availableWidth - firstColWidth - 2.0) / 7).clamp(84.0, 300.0).floorToDouble();
+        final contentWidth = firstColWidth + (dayColWidth * 7);
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _buildStatusBar(),
-
-            // Scrollable Content
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 18),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+            // Dòng thông tin sinh viên chuẩn web trường: Mã SV: 23103035 - Họ tên: Mai Đàm Thế Kiên
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: RichText(
+                text: TextSpan(
+                  style: const TextStyle(fontSize: 12.5, color: Color(0xFF1E293B)),
                   children: [
-                    const SizedBox(height: 6),
-
-                    // Tiêu đề: Đăng ký học phần
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'Đăng ký học phần',
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w900,
-                            color: Color(0xFF0F172A),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFEFF6FF),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: const Color(0xFFBFDBFE)),
-                          ),
-                          child: Text(
-                            '$totalCredits TC đã chọn',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF1D4ED8),
-                            ),
-                          ),
-                        ),
-                      ],
+                    const TextSpan(text: 'Mã SV: '),
+                    TextSpan(
+                      text: _activeStudentId,
+                      style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                     ),
-                    const SizedBox(height: 8),
-
-                    // Thanh Quản lý Phương án / Kế hoạch Đăng ký (CRUD: Thêm, Sửa, Xóa, Chọn)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.bookmark_outline, size: 16, color: Color(0xFF1D4ED8)),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: Row(
-                                children: planner.plans.map((p) {
-                                  final isCurrent = p.id == planner.activePlanId;
-                                  return Padding(
-                                    padding: const EdgeInsets.only(right: 6),
-                                    child: ChoiceChip(
-                                      label: Text(p.name, style: TextStyle(fontSize: 11, fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal)),
-                                      selected: isCurrent,
-                                      onSelected: (_) => planner.switchPlan(p.id),
-                                      selectedColor: const Color(0xFFDBEAFE),
-                                    ),
-                                  );
-                                }).toList(),
-                              ),
-                            ),
-                          ),
-                          PopupMenuButton<String>(
-                            icon: const Icon(Icons.more_vert, size: 18, color: Color(0xFF64748B)),
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(),
-                            itemBuilder: (ctx) => [
-                              const PopupMenuItem(
-                                value: 'create',
-                                child: Row(
-                                  children: [
-                                    Icon(Icons.add, size: 16, color: Color(0xFF1D4ED8)),
-                                    SizedBox(width: 8),
-                                    Text('Tạo phương án mới', style: TextStyle(fontSize: 12)),
-                                  ],
-                                ),
-                              ),
-                              const PopupMenuItem(
-                                value: 'rename',
-                                child: Row(
-                                  children: [
-                                    Icon(Icons.edit_outlined, size: 16, color: Color(0xFF0F172A)),
-                                    SizedBox(width: 8),
-                                    Text('Đổi tên phương án', style: TextStyle(fontSize: 12)),
-                                  ],
-                                ),
-                              ),
-                              if (planner.plans.length > 1)
-                                const PopupMenuItem(
-                                  value: 'delete',
-                                  child: Row(
-                                    children: [
-                                      Icon(Icons.delete_outline, size: 16, color: Color(0xFFDC2626)),
-                                      SizedBox(width: 8),
-                                      Text('Xóa phương án này', style: TextStyle(fontSize: 12, color: Color(0xFFDC2626))),
-                                    ],
-                                  ),
-                                ),
-                            ],
-                            onSelected: (val) {
-                              if (val == 'create') {
-                                _showCreatePlanDialog(planner);
-                              } else if (val == 'rename') {
-                                _showRenamePlanDialog(planner);
-                              } else if (val == 'delete') {
-                                _confirmDeletePlanDialog(planner);
-                              }
-                            },
-                          ),
-                        ],
-                      ),
+                    const TextSpan(text: ' - Họ tên: '),
+                    TextSpan(
+                      text: _currentStudentName,
+                      style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
                     ),
-                    const SizedBox(height: 10),
-
-                    // Nút mở Bộ Lập Kế Hoạch Tín Chỉ Tự Động (CSP Clean Architecture)
-                    InkWell(
-                      onTap: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => const CourseSelectionScreen(),
-                          ),
-                        );
-                      },
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 10),
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFF2563EB), Color(0xFF1D4ED8)],
-                          ),
-                          borderRadius: BorderRadius.circular(12),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF2563EB).withValues(alpha: 0.25),
-                              blurRadius: 8,
-                              offset: const Offset(0, 3),
-                            ),
-                          ],
-                        ),
-                        child: const Row(
-                          children: [
-                            Icon(Icons.auto_awesome_rounded, color: Colors.white, size: 20),
-                            SizedBox(width: 8),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Lập Kế Hoạch Tín Chỉ Tự Động (CSP)',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                  Text(
-                                    'Tối ưu thời khóa biểu không trùng lịch, học sáng/chiều',
-                                    style: TextStyle(
-                                      color: Color(0xFFBFDBFE),
-                                      fontSize: 10.5,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            Icon(Icons.arrow_forward_ios_rounded, color: Colors.white, size: 14),
-                          ],
-                        ),
-                      ),
-                    ),
-
-                    // Ô tìm kiếm: Tìm môn học, mã HP...
-                    Container(
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: TextField(
-                        onChanged: (val) => setState(() => _searchRegistrationText = val),
-                        style: const TextStyle(fontSize: 12.5),
-                        decoration: const InputDecoration(
-                          hintText: 'Tìm môn học, mã HP, giảng viên...',
-                          hintStyle: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
-                          prefixIcon: Icon(Icons.search, size: 18, color: Color(0xFF94A3B8)),
-                          border: InputBorder.none,
-                          isDense: true,
-                          contentPadding: EdgeInsets.symmetric(vertical: 8),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-
-                    // Thanh phân hệ: Môn đã chọn | Học phần mở ĐK | Xem trước TKB
-                    Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF1F5F9),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Row(
-                        children: [
-                          _buildRegSubTabPill(
-                            index: 0,
-                            label: 'Môn đã chọn (${selectedSections.isNotEmpty ? selectedSections.length : 3})',
-                          ),
-                          _buildRegSubTabPill(
-                            index: 1,
-                            label: 'Học phần mở ĐK',
-                          ),
-                          _buildRegSubTabPill(
-                            index: 2,
-                            label: 'Xem trước TKB',
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-
-                    // Nội dung theo phân hệ
-                    if (_registrationSubTab == 0) ...[
-                      _buildSelectedCoursesSubTab(planner, selectedSections, totalCredits),
-                    ] else if (_registrationSubTab == 1) ...[
-                      _buildAvailableCoursesSubTab(planner),
-                    ] else ...[
-                      _buildPreviewAndAiSubTab(planner, totalCredits),
-                    ],
-
-                    const SizedBox(height: 18),
                   ],
                 ),
               ),
             ),
 
-            // Bottom Navigation Bar
+            // Tiêu đề tuần màu đỏ chuẩn Cổng TTN: "Từ ngày dd/MM/yyyy đến ngày dd/MM/yyyy"
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                weekSchedule.weekTitle,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFDC2626), // Màu đỏ chuẩn web TTN
+                ),
+              ),
+            ),
+
+            // Bảng thời khóa biểu cuộn ngang mượt mà trên mọi thiết bị
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Container(
+                clipBehavior: Clip.hardEdge,
+                decoration: BoxDecoration(
+                  border: Border.all(color: borderColor, width: 1),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.04),
+                      blurRadius: 4,
+                      offset: const Offset(0, 1),
+                    ),
+                  ],
+                ),
+                child: SizedBox(
+                  width: contentWidth,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // Header Row: Thứ / Buổi (ô chéo) + 7 ngày
+                      Container(
+                        color: const Color(0xFF003E6B), // Xanh đậm Navy chuẩn web TTN
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildDiagonalHeaderCell(firstColWidth, 44, borderColor),
+                            ...daysHeader.map((d) {
+                              final isLast = d == daysHeader.last;
+                              return SizedBox(
+                                width: dayColWidth,
+                                height: 44,
+                                child: Container(
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    border: Border(
+                                      right: isLast ? BorderSide.none : const BorderSide(color: borderColor, width: 1),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      Text(
+                                        d.$1,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        d.$2,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            }),
+                          ],
+                        ),
+                      ),
+
+                      // Hàng: Sáng (Nền xanh nhạt #DEF3F6 chuẩn web trường)
+                      buildSessionRow(
+                        sessionName: 'Sáng',
+                        bgColor: const Color(0xFFDEF3F6),
+                        minHeight: morningHasLessons ? 85 : 36,
+                        dayColWidth: dayColWidth,
+                      ),
+
+                      // Hàng: Chiều (Nền trắng #FFFFFF chuẩn web trường)
+                      buildSessionRow(
+                        sessionName: 'Chiều',
+                        bgColor: Colors.white,
+                        minHeight: afternoonHasLessons ? 85 : 36,
+                        dayColWidth: dayColWidth,
+                      ),
+
+                      // Hàng: Tối (Nền xanh nhạt #DEF3F6 chuẩn web trường)
+                      buildSessionRow(
+                        sessionName: 'Tối',
+                        bgColor: const Color(0xFFDEF3F6),
+                        minHeight: eveningHasLessons ? 70 : 32,
+                        dayColWidth: dayColWidth,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+            // Thông báo tuần trống nếu tuần không có lịch
+            if (weekSchedule.isEmptyWeek) ...[
+              const SizedBox(height: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFFBEB),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: const Color(0xFFFDE68A)),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.info_outline, size: 14, color: Color(0xFFD97706)),
+                    const SizedBox(width: 6),
+                    Text(
+                      'Tuần $_selectedWeekNumber không có lịch học (Hết môn hoặc nghỉ thi theo cổng ttn.edu.vn)',
+                      style: const TextStyle(fontSize: 10.5, color: Color(0xFFB45309), fontStyle: FontStyle.italic),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
+            // Dòng trạng thái số lượng buổi học trong tuần
+            Padding(
+              padding: const EdgeInsets.only(top: 4, left: 2, right: 2),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Mã SV: $_activeStudentId • $_currentStudentName',
+                    style: const TextStyle(fontSize: 10, color: Color(0xFF64748B)),
+                  ),
+                  Text(
+                    weekSchedule.isEmptyWeek
+                        ? 'Tuần trống (0 buổi học)'
+                        : '${weekSchedule.totalLessonsCount} buổi học trong tuần',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      color: weekSchedule.isEmptyWeek ? const Color(0xFFD97706) : const Color(0xFF1D4ED8),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildDiagonalHeaderCell(double width, double height, Color borderColor) {
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        border: Border(right: BorderSide(color: borderColor)),
+      ),
+      child: CustomPaint(
+        painter: _UniPlanDiagonalPainter(borderColor),
+        child: const Stack(
+          children: [
+            Positioned(
+              top: 4,
+              right: 5,
+              child: Text(
+                'Thứ',
+                style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.bold),
+              ),
+            ),
+            Positioned(
+              bottom: 4,
+              left: 5,
+              child: Text(
+                'Buổi',
+                style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ===========================================================================
+  // MÀN HÌNH 3: ĐĂNG KÝ HỌC PHẦN (Khớp 100% Ảnh Chụp của Người Dùng)
+  // ===========================================================================
+  Widget _buildRegistrationPhoneScreen({bool allowNav = false}) {
+    return Scaffold(
+      backgroundColor: const Color(0xFFF8FAFC),
+      body: SafeArea(
+        child: Column(
+          children: [
+            // Thanh AppBar màu xanh đậm chuẩn Đại học Tây Nguyên (Khớp 100% ảnh chụp 1)
+            Container(
+              color: const Color(0xFF1652B2),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(
+                children: [
+                  InkWell(
+                    onTap: () => setState(() => _currentNavIndex = 1),
+                    borderRadius: BorderRadius.circular(20),
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.arrow_back, color: Colors.white, size: 22),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text(
+                      'Đăng ký môn học',
+                      style: TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () {
+                      _showRegistrationFilterSheet(context);
+                    },
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.filter_alt, size: 18, color: Colors.white),
+                          const SizedBox(width: 4),
+                          InkWell(
+                            onTap: () {
+                              setState(() {
+                                _searchRegistrationText = '';
+                                _filterOnlySelected = null;
+                                _registrationTabMode = 0;
+                              });
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Đã làm mới danh sách môn học'),
+                                  duration: Duration(seconds: 1),
+                                ),
+                              );
+                            },
+                            child: const Text(
+                              'Bỏ lọc',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            // Scrollable Content - Đầy đủ 3 chế độ xem chuẩn theo Hướng dẫn Cổng Đào Tạo E-learning
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // 0. THÔNG TIN SINH VIÊN & ĐIỂM TBCTL (Khớp 100% Header Phần mềm ĐKHP ĐH Tây Nguyên)
+                    Builder(
+                      builder: (context) {
+                        final regGpa = _gradesResult?.summary.gpa4 ?? TTNDatabase.calculateGpaForStudent(_activeStudentId);
+                        final sName = _gradesResult?.fullName ?? _currentStudentName;
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF0FDF4),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFF86EFAC)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  const Icon(Icons.badge_outlined, size: 16, color: Color(0xFF15803D)),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      'Mã SV: $_activeStudentId • $sName',
+                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Color(0xFF166534)),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF166534),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      'Điểm TBCTL: ${regGpa.toStringAsFixed(2)}',
+                                      style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w800),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                'Ngành: $_currentStudentMajor • Lớp: $_currentStudentMajor $_currentStudentCohort',
+                                style: const TextStyle(fontSize: 10.5, color: Color(0xFF15803D), fontWeight: FontWeight.w500),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+
+                    // 1. BANNER THÔNG BÁO VÀNG CHUẨN (Khớp 100% Ảnh người dùng)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF9C3),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFDE047)),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: const [
+                          Icon(Icons.info_outline, color: Color(0xFF854D0E), size: 18),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Hiện bạn có lịch đăng ký tín chỉ học tập. Chú ý đăng ký trong thời hạn cho phép!',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF854D0E),
+                                height: 1.3,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    // 2. HỘP TIẾN ĐỘ TÍN CHỈ & HẠN ĐĂNG KÝ (Khớp 100% Ảnh người dùng)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFFED7AA)),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.02),
+                            blurRadius: 4,
+                            offset: const Offset(0, 1),
+                          ),
+                        ],
+                      ),
+                      child: Column(
+                        children: [
+                          // Banner vàng kem: Năm học 2026 - 2027 | Học Kỳ 1
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 12),
+                            decoration: const BoxDecoration(
+                              color: Color(0xFFFEF3C7),
+                              borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
+                            ),
+                            child: const Text(
+                              'Năm học 2026 - 2027 | Học Kỳ 1',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF78350F),
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: const [
+                                    Icon(Icons.access_time_rounded, size: 13.5, color: Color(0xFFB45309)),
+                                    SizedBox(width: 5),
+                                    Expanded(
+                                      child: Text(
+                                        'Hạn đăng ký: 30/09/2026 00:00 ↔ 04/10/2026 23:59',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.bold,
+                                          color: Color(0xFF1E293B),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 5),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    RichText(
+                                      text: TextSpan(
+                                        style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                        children: [
+                                          const TextSpan(text: 'Tín chỉ tối thiểu: '),
+                                          const TextSpan(
+                                            text: '14.0 TC   ',
+                                            style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                                          ),
+                                          const TextSpan(text: '• Đã chọn: '),
+                                          TextSpan(
+                                            text: '${_totalRegisteredCredits.toStringAsFixed(1)} TC',
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              color: _totalRegisteredCredits >= 14 ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Text(
+                                      _totalRegisteredCredits >= 14
+                                          ? '✓ Đạt chuẩn'
+                                          : 'Thiếu ${(14.0 - _totalRegisteredCredits).clamp(0, 14).toStringAsFixed(1)} TC',
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: _totalRegisteredCredits >= 14 ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 5),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: LinearProgressIndicator(
+                                    value: (_totalRegisteredCredits / 24.0).clamp(0.0, 1.0),
+                                    minHeight: 5,
+                                    backgroundColor: const Color(0xFFE2E8F0),
+                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                      _totalRegisteredCredits >= 14 ? const Color(0xFF16A34A) : const Color(0xFFEA580C),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    // 3. SEGMENT CHUYỂN ĐỔI 3 TAB (Thẻ tương tác, Bảng Cổng ĐT, Học phần đã ĐK)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE2E8F0),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          _buildTabSegmentItem(0, '📱 Đăng ký thẻ'),
+                          _buildTabSegmentItem(1, '📋 Bảng Cổng ĐT'),
+                          _buildTabSegmentItem(2, '📊 Học phần đã ĐK'),
+                        ],
+                      ),
+                    ),
+
+                    // 4. THANH HÀNH ĐỘNG: TIÊU ĐỀ & NÚT THÊM MÔN HỌC MỚI (CRUD)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            _registrationTabMode == 0
+                                ? 'Danh sách mở đăng ký (${_availableRegistrationCourses.length} môn)'
+                                : (_registrationTabMode == 1
+                                    ? 'Bảng đăng ký Cổng TTN (${_availableRegistrationCourses.length} môn)'
+                                    : 'Học phần đã đăng ký (${_registeredCourses.length} môn)'),
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                          ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF1D4ED8),
+                              foregroundColor: Colors.white,
+                              elevation: 1,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            ),
+                            icon: const Icon(Icons.add_circle_outline, size: 15),
+                            label: const Text(
+                              '+ Thêm môn',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                            ),
+                            onPressed: _showAddCourseDialog,
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    // 5. NỘI DUNG TƯƠNG ỨNG TỪNG CHẾ ĐỘ XEM
+                    if (_registrationTabMode == 0)
+                      _buildCardsRegistrationView()
+                    else if (_registrationTabMode == 1)
+                      _buildPortalTableView()
+                    else
+                      _buildRegisteredCoursesDetailView(),
+
+                    const SizedBox(height: 16),
+                  ],
+                ),
+              ),
+            ),
+
+            // Bottom Navigation Bar chuẩn 5 tabs
             _buildBottomBar(activeIndex: 2, allowNav: allowNav),
           ],
         ),
@@ -2563,14 +3059,14 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  Widget _buildRegSubTabPill({required int index, required String label}) {
-    final isSelected = _registrationSubTab == index;
+  Widget _buildTabSegmentItem(int index, String label) {
+    final isSelected = _registrationTabMode == index;
     return Expanded(
       child: InkWell(
-        onTap: () => setState(() => _registrationSubTab = index),
+        onTap: () => setState(() => _registrationTabMode = index),
         borderRadius: BorderRadius.circular(8),
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6),
+          padding: const EdgeInsets.symmetric(vertical: 7),
           decoration: BoxDecoration(
             color: isSelected ? Colors.white : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
@@ -2578,22 +3074,19 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                 ? [
                     BoxShadow(
                       color: Colors.black.withValues(alpha: 0.05),
-                      blurRadius: 4,
-                      offset: const Offset(0, 2),
+                      blurRadius: 3,
+                      offset: const Offset(0, 1),
                     ),
                   ]
                 : null,
           ),
-          child: Center(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-                color: isSelected ? const Color(0xFF1D4ED8) : const Color(0xFF64748B),
-              ),
+          child: Text(
+            label,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+              color: isSelected ? const Color(0xFF1E40AF) : const Color(0xFF64748B),
             ),
           ),
         ),
@@ -2601,400 +3094,173 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  // --- Sub-Tab 0: MÔN ĐÃ CHỌN (Khớp 100% ảnh chụp) ---
-  Widget _buildSelectedCoursesSubTab(
-    PlannerProvider planner,
-    List<ClassSection> selectedSections,
-    int totalCredits,
-  ) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Danh sách môn đã chọn (7/20 tín chỉ)
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Danh sách môn đã chọn ($totalCredits/20 tín chỉ)',
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            InkWell(
-              onTap: () => setState(() => _registrationSubTab = 1),
-              child: const Text(
-                '+ Thêm môn',
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF1D4ED8)),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-
-        // Danh sách các môn đã chọn
-        if (selectedSections.isNotEmpty) ...[
-          ...selectedSections.map((sec) {
-            final course = planner.getCourseByCode(sec.courseCode);
-            final credits = course?.credits ?? 3;
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF8FAFC),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                ),
-                child: Row(
-                  children: [
-                    // Checkbox xanh
-                    InkWell(
-                      onTap: () {
-                        planner.removeSection(sec.courseCode);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Đã hủy môn: ${sec.courseName}'),
-                            duration: const Duration(seconds: 1),
-                          ),
-                        );
-                      },
-                      child: Container(
-                        width: 18,
-                        height: 18,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1D4ED8),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: const Icon(Icons.check, size: 13, color: Colors.white),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-
-                    // Tên môn học & chi tiết
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            sec.courseName,
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.bold,
-                              color: Color(0xFF0F172A),
-                            ),
-                          ),
-                          Text(
-                            '${sec.id} • GV: ${sec.lecturer}',
-                            style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    // Số tín chỉ
-                    Text(
-                      '$credits TC',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF334155),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-
-                    // Nút xóa/hủy
-                    InkWell(
-                      onTap: () {
-                        planner.removeSection(sec.courseCode);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Đã xóa môn: ${sec.courseName}'),
-                            duration: const Duration(seconds: 1),
-                          ),
-                        );
-                      },
-                      child: const Icon(Icons.close, size: 16, color: Color(0xFF94A3B8)),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }),
-        ] else ...[
-          // Mẫu chuẩn ảnh khi chưa chọn lớp section cụ thể
-          if (_matchesSearch('Kỹ thuật phần mềm')) ...[
-            _buildRegisteredCourseItem(
-              id: 'ktpm',
-              title: 'Kỹ thuật phần mềm',
-              credits: 3,
-            ),
-            const SizedBox(height: 6),
-          ],
-          if (_matchesSearch('Trí tuệ nhân tạo')) ...[
-            _buildRegisteredCourseItem(
-              id: 'ttnt',
-              title: 'Trí tuệ nhân tạo',
-              credits: 3,
-            ),
-            const SizedBox(height: 6),
-          ],
-          if (_matchesSearch('Thể dục (Bóng rổ)')) ...[
-            _buildRegisteredCourseItem(
-              id: 'theduc',
-              title: 'Thể dục (Bóng rổ)',
-              credits: 1,
-            ),
-            const SizedBox(height: 6),
-          ],
-        ],
-
-        const SizedBox(height: 18),
-
-        // Dự kiến lịch học & Gợi ý từ AI
-        const Text(
-          'Dự kiến lịch học & Gợi ý từ AI',
-          style: TextStyle(
-            fontSize: 13.5,
-            fontWeight: FontWeight.bold,
-            color: Color(0xFF0F172A),
-          ),
-        ),
-        const Text(
-          'Bản xem trước TKB để tránh trùng lịch hiện',
-          style: TextStyle(
-            fontSize: 11,
-            color: Color(0xFF64748B),
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        const SizedBox(height: 8),
-
-        // Mini preview table
-        _buildMiniPreviewTable(),
-        const SizedBox(height: 10),
-
-        // Thông báo AI: ✨ AI: Không phát hiện xung đột lịch học!
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: planner.hasErrors ? const Color(0xFFFEE2E2) : const Color(0xFFFEF9C3), // Đỏ nếu lỗi, vàng dịu nếu tốt
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                planner.hasErrors ? Icons.warning_amber_rounded : Icons.auto_awesome,
-                color: planner.hasErrors ? const Color(0xFFDC2626) : const Color(0xFFD97706),
-                size: 15,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  planner.hasErrors
-                      ? 'AI Cảnh báo: Có ${planner.errorCount} xung đột lịch học cần xử lý!'
-                      : (totalCredits < 12 && totalCredits > 0
-                          ? 'AI: Đã chọn $totalCredits TC (Chưa đủ mức tối thiểu 12 TC theo quy chế ĐH Tây Nguyên)'
-                          : 'AI: Không phát hiện xung đột lịch học!'),
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: planner.hasErrors ? const Color(0xFFB91C1C) : const Color(0xFFB45309),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-
-        // Nút to màu xanh: Xác nhận Đăng ký
-        SizedBox(
-          width: double.infinity,
-          height: 42,
-          child: ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF1D4ED8), // Xanh dương chuẩn ảnh
-              foregroundColor: Colors.white,
-              elevation: 0,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            onPressed: () {
-              _showConfirmRegistrationDialog(planner, totalCredits);
-            },
-            child: Text(
-              'Xác nhận Đăng ký ($totalCredits tín chỉ)',
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  // --- Sub-Tab 1: HỌC PHẦN MỞ ĐĂNG KÝ (Tìm kiếm & Chọn lớp trực tiếp) ---
-  Widget _buildAvailableCoursesSubTab(PlannerProvider planner) {
-    final query = _searchRegistrationText.trim().toLowerCase();
-    final availableCourses = planner.courses.where((c) {
-      if (query.isEmpty) return true;
-      return c.name.toLowerCase().contains(query) ||
-          c.code.toLowerCase().contains(query) ||
-          c.department.toLowerCase().contains(query) ||
-          c.sections.any((s) => s.lecturer.toLowerCase().contains(query) || s.id.toLowerCase().contains(query));
+  /// CHẾ ĐỘ XEM CHUẨN KHỚP 100% ẢNH 2: Danh sách học phần mở đăng ký
+  Widget _buildCardsRegistrationView() {
+    final filteredCourses = _availableRegistrationCourses.where((course) {
+      if (_filterOnlySelected != null) {
+        final reg = _isCourseRegistered(course['code'] as String);
+        if (_filterOnlySelected! && !reg) return false;
+        if (!_filterOnlySelected! && reg) return false;
+      }
+      if (_searchRegistrationText.isEmpty) return true;
+      final q = _searchRegistrationText.toLowerCase();
+      final name = (course['name'] as String? ?? '').toLowerCase();
+      final code = (course['code'] as String? ?? '').toLowerCase();
+      return name.contains(q) || code.contains(q);
     }).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Học phần mở ĐK (${availableCourses.length} môn)',
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
-            ),
-            const Text('Học kỳ 1 • 2026-2027', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
-          ],
-        ),
-        const SizedBox(height: 8),
-
-        if (availableCourses.isEmpty)
+        if (filteredCourses.isEmpty)
           Container(
-            padding: const EdgeInsets.all(24),
-            alignment: Alignment.center,
-            child: const Text('Không tìm thấy học phần phù hợp.', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 16),
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: const Center(
+              child: Text(
+                'Không tìm thấy môn học phù hợp',
+                style: TextStyle(fontSize: 13, color: Color(0xFF94A3B8)),
+              ),
+            ),
           )
         else
-          ...availableCourses.map((course) {
-            final isEnrolledInCourse = planner.isCourseSelected(course.code);
-
-            return Container(
-              margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: isEnrolledInCourse ? const Color(0xFFF0FDF4) : const Color(0xFFF8FAFC),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: isEnrolledInCourse ? const Color(0xFF86EFAC) : const Color(0xFFE2E8F0),
-                  width: isEnrolledInCourse ? 1.5 : 1,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Hàng tiêu đề môn học & số tín chỉ
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFDBEAFE),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          course.code,
-                          style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF1E40AF)),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          course.name,
-                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFFEF3C7),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(
-                          '${course.credits} TC',
-                          style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFFB45309)),
-                        ),
-                      ),
-                    ],
+          ...filteredCourses.map((course) {
+            final isRegistered = _isCourseRegistered(course['code'] as String);
+            return InkWell(
+              onTap: () => _toggleCourseRegistration(course),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isRegistered ? const Color(0xFF2563EB) : const Color(0xFFE2E8F0),
+                    width: isRegistered ? 1.5 : 1.0,
                   ),
-
-                  // Môn tiên quyết nếu có
-                  if (course.prerequisites.isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      'Tiên quyết: ${course.prerequisites.join(", ")}',
-                      style: const TextStyle(fontSize: 10.5, color: Color(0xFFEA580C), fontWeight: FontWeight.w500),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.02),
+                      blurRadius: 4,
+                      offset: const Offset(0, 1),
                     ),
                   ],
-                  const SizedBox(height: 8),
-
-                  // Danh sách các lớp học phần (sections)
-                  ...course.sections.map((sec) {
-                    final isSelected = planner.isSectionSelected(sec.id);
-                    final slot = sec.slots.isNotEmpty ? sec.slots.first : null;
-                    final timeText = slot != null ? 'Thứ ${slot.dayOfWeek} (Tiết ${slot.startPeriod}-${slot.endPeriod}) • P.${slot.room}' : 'Lịch theo thông báo';
-
-                    return Container(
-                      margin: const EdgeInsets.only(top: 6),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                ),
+                child: Row(
+                  children: [
+                    // Checkbox chuẩn 100% Ảnh 2
+                    Container(
+                      width: 20,
+                      height: 20,
                       decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(8),
+                        color: isRegistered ? const Color(0xFF1D4ED8) : Colors.white,
+                        borderRadius: BorderRadius.circular(4),
                         border: Border.all(
-                          color: isSelected ? const Color(0xFF22C55E) : const Color(0xFFCBD5E1),
+                          color: isRegistered ? const Color(0xFF1D4ED8) : const Color(0xFF94A3B8),
+                          width: 1.5,
                         ),
                       ),
-                      child: Row(
+                      child: isRegistered
+                          ? const Icon(Icons.check, size: 15, color: Colors.white)
+                          : null,
+                    ),
+                    const SizedBox(width: 12),
+
+                    // Thông tin môn học & số lượng còn lại chuẩn 100% Ảnh 2
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                          Text(
+                            '${course['name']} - ${course['code']}',
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF0F172A),
+                              height: 1.25,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          RichText(
+                            text: TextSpan(
+                              style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
                               children: [
-                                Text(
-                                  'Lớp: ${sec.id} • GV: ${sec.lecturer}',
-                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF1E293B)),
-                                  overflow: TextOverflow.ellipsis,
+                                TextSpan(text: 'Số lượng: ${course['capacity']}   '),
+                                const TextSpan(text: 'Còn lại: '),
+                                TextSpan(
+                                  text: '${course['remaining']}   ',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF16A34A),
+                                  ),
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  '$timeText • Sĩ số: ${sec.enrolled}/${sec.capacity}',
-                                  style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
+                                const TextSpan(text: 'Tín chỉ: '),
+                                TextSpan(
+                                  text: '${course['credits'] is double ? (course['credits'] as double).toStringAsFixed(0) : course['credits']}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF2563EB),
+                                  ),
                                 ),
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-
-                          // Nút Đăng ký hoặc Hủy
-                          ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: isSelected ? const Color(0xFFDCFCE7) : const Color(0xFF1D4ED8),
-                              foregroundColor: isSelected ? const Color(0xFF166534) : Colors.white,
-                              elevation: 0,
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                            ),
-                            onPressed: () {
-                              _handleSectionToggle(planner, course, sec, isSelected);
-                            },
-                            child: Text(
-                              isSelected ? '✓ Đã chọn' : '+ Đăng ký',
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
-                            ),
-                          ),
                         ],
                       ),
-                    );
-                  }),
-                ],
+                    ),
+                    const SizedBox(width: 8),
+
+                    // Hàng nút thao tác: Sửa ✏️, Xóa 🗑️, Chi tiết [↗]
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        InkWell(
+                          onTap: () => _showEditCourseDialog(course, _availableRegistrationCourses.indexOf(course)),
+                          borderRadius: BorderRadius.circular(6),
+                          child: const Padding(
+                            padding: EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.edit_outlined,
+                              size: 19,
+                              color: Color(0xFF2563EB),
+                            ),
+                          ),
+                        ),
+                        InkWell(
+                          onTap: () => _confirmDeleteCourseDialog(course, _availableRegistrationCourses.indexOf(course)),
+                          borderRadius: BorderRadius.circular(6),
+                          child: const Padding(
+                            padding: EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.delete_outline_rounded,
+                              size: 19,
+                              color: Color(0xFFDC2626),
+                            ),
+                          ),
+                        ),
+                        InkWell(
+                          onTap: () => _showCourseDetailModal(context, course),
+                          borderRadius: BorderRadius.circular(6),
+                          child: const Padding(
+                            padding: EdgeInsets.all(4),
+                            child: Icon(
+                              Icons.open_in_new_rounded,
+                              size: 19,
+                              color: Color(0xFFC2410C),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             );
           }),
@@ -3002,367 +3268,1327 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  // Xử lý logic đăng ký an toàn: kiểm tra điều kiện tiên quyết & xung đột trùng lịch
-  void _handleSectionToggle(PlannerProvider planner, Course course, ClassSection sec, bool isSelected) {
-    if (isSelected) {
-      planner.removeSection(course.code);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Đã hủy đăng ký môn ${course.name}'),
-          backgroundColor: const Color(0xFF475569),
-          duration: const Duration(seconds: 1),
-        ),
-      );
-      return;
-    }
+  // ===========================================================================
+  // TÍNH NĂNG CRUD: THÊM, SỬA, XÓA MÔN HỌC ĐĂNG KÝ TÍN CHỈ
+  // ===========================================================================
 
-    // 1. Kiểm tra môn tiên quyết
-    final missingPrereqs = course.prerequisites.where((p) => !planner.profile.passedCourses.contains(p)).toList();
-    if (missingPrereqs.isNotEmpty) {
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626)),
+  /// 1. THÊM MÔN HỌC MỚI (Add Course)
+  void _showAddCourseDialog() {
+    final nameCtrl = TextEditingController();
+    final codeCtrl = TextEditingController();
+    final creditsCtrl = TextEditingController(text: '3.0');
+    final groupCtrl = TextEditingController(text: '01');
+    final classCtrl = TextEditingController(text: 'K68CNTTF');
+    final scheduleCtrl = TextEditingController(text: 'Thứ 2 (Tiết 1-4)');
+    final roomCtrl = TextEditingController(text: 'Phòng 6.11');
+    final lecturerCtrl = TextEditingController(text: 'TS. Giảng Viên');
+    final capacityCtrl = TextEditingController(text: '40');
+    final remainingCtrl = TextEditingController(text: '38');
+    bool autoRegister = true;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: Row(
+            children: const [
+              Icon(Icons.add_circle, color: Color(0xFF1D4ED8), size: 22),
               SizedBox(width: 8),
-              Text('Chưa đạt môn tiên quyết', style: TextStyle(fontSize: 15)),
+              Expanded(
+                child: Text(
+                  'Thêm Môn Học Đăng Ký Mới',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                ),
+              ),
             ],
           ),
-          content: Text(
-            'Học phần "${course.name}" yêu cầu bạn phải hoàn thành học phần tiên quyết: ${missingPrereqs.join(", ")} trước khi đăng ký.',
-            style: const TextStyle(fontSize: 12.5),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Tên môn học (*)',
+                      hintText: 'Ví dụ: Lập trình Flutter nâng cao',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: codeCtrl,
+                          textCapitalization: TextCapitalization.characters,
+                          decoration: InputDecoration(
+                            labelText: 'Mã học phần (*)',
+                            hintText: 'Ví dụ: TH03450',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 90,
+                        child: TextField(
+                          controller: creditsCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(
+                            labelText: 'Số TC (*)',
+                            hintText: '3.0',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: groupCtrl,
+                          decoration: InputDecoration(
+                            labelText: 'Nhóm tổ',
+                            hintText: '01',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: classCtrl,
+                          decoration: InputDecoration(
+                            labelText: 'Lớp học phần',
+                            hintText: 'K68CNTTF',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: scheduleCtrl,
+                    decoration: InputDecoration(
+                      labelText: 'Thời gian & Lịch học',
+                      hintText: 'Thứ 2 (Tiết 1-4)',
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: roomCtrl,
+                          decoration: InputDecoration(
+                            labelText: 'Phòng học',
+                            hintText: 'Phòng 6.11',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: lecturerCtrl,
+                          decoration: InputDecoration(
+                            labelText: 'Giảng viên',
+                            hintText: 'TS. Nguyễn Văn A',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: capacityCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(
+                            labelText: 'Sĩ số tối đa',
+                            hintText: '40',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: remainingCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(
+                            labelText: 'Còn lại',
+                            hintText: '38',
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  CheckboxListTile(
+                    value: autoRegister,
+                    onChanged: (val) => setDialogState(() => autoRegister = val ?? true),
+                    title: const Text(
+                      'Xác nhận đăng ký môn học này ngay lập tức',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF1D4ED8)),
+                    ),
+                    subtitle: const Text(
+                      'Môn học sẽ được cộng ngay vào tổng tín chỉ và thời khóa biểu',
+                      style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                    ),
+                    controlAffinity: ListTileControlAffinity.leading,
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                ],
+              ),
+            ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Đã hiểu')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Hủy', style: TextStyle(color: Color(0xFF64748B))),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF1D4ED8),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
+              icon: const Icon(Icons.check, size: 16),
+              label: const Text('Lưu Học Phần', style: TextStyle(fontWeight: FontWeight.bold)),
+              onPressed: () {
+                final name = nameCtrl.text.trim();
+                final code = codeCtrl.text.trim().toUpperCase();
+                final credits = double.tryParse(creditsCtrl.text.trim()) ?? 3.0;
+                final capacity = int.tryParse(capacityCtrl.text.trim()) ?? 40;
+                final remaining = int.tryParse(remainingCtrl.text.trim()) ?? 38;
+
+                if (name.isEmpty || code.isEmpty) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Vui lòng nhập đầy đủ Tên môn học và Mã học phần!'),
+                      backgroundColor: Color(0xFFDC2626),
+                    ),
+                  );
+                  return;
+                }
+
+                final newCourse = {
+                  'code': code,
+                  'name': name,
+                  'credits': credits,
+                  'capacity': capacity,
+                  'remaining': remaining,
+                  'group': groupCtrl.text.trim().isEmpty ? '01' : groupCtrl.text.trim(),
+                  'className': classCtrl.text.trim().isEmpty ? 'K68CNTTF' : classCtrl.text.trim(),
+                  'schedule': scheduleCtrl.text.trim().isEmpty ? 'Thứ 2 (Tiết 1-4)' : scheduleCtrl.text.trim(),
+                  'room': roomCtrl.text.trim().isEmpty ? 'Phòng 6.11' : roomCtrl.text.trim(),
+                  'lecturer': lecturerCtrl.text.trim().isEmpty ? 'Giảng viên' : lecturerCtrl.text.trim(),
+                  'theory': (credits * 10).toInt(),
+                  'practice': (credits * 5).toInt(),
+                  'internship': 0,
+                  'examPeriods': 2,
+                  'isCondition': false,
+                };
+
+                setState(() {
+                  _availableRegistrationCourses.insert(0, newCourse);
+                  if (autoRegister) {
+                    if (!_isCourseRegistered(code)) {
+                      _registeredCourses.add(Map<String, dynamic>.from(newCourse));
+                    }
+                    final slot = TTNDatabase.parseScheduleStringToSlot(
+                      name,
+                      newCourse['schedule'] as String?,
+                      room: newCourse['room'] as String?,
+                      lecturer: newCourse['lecturer'] as String?,
+                      courseCode: code,
+                    );
+                    if (slot != null) {
+                      TTNDatabase.addCustomTimetableEvent(_activeStudentId, slot);
+                    }
+                  }
+                  StorageService.saveAvailableCoursesForStudent(_activeStudentId, _availableRegistrationCourses);
+                  StorageService.saveAvailableCourses(_availableRegistrationCourses);
+                  StorageService.saveRegisteredCoursesForStudent(_activeStudentId, _registeredCourses);
+                  StorageService.saveRegisteredCourses(_registeredCourses);
+                });
+
+                Navigator.pop(ctx);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('✅ Đã thêm môn học "$name" ($code - $credits TC)${autoRegister ? " và đăng ký thành công!" : " vào danh sách mở!"}'),
+                    backgroundColor: const Color(0xFF16A34A),
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+            ),
           ],
         ),
-      );
-      return;
-    }
-
-    // 2. Kiểm tra xung đột lịch học (Trùng thứ, tiết)
-    String? conflictReason;
-    for (final existing in planner.activePlan.selectedSections.values) {
-      if (existing.courseCode == course.code) continue;
-      for (final s1 in existing.slots) {
-        for (final s2 in sec.slots) {
-          if (s1.dayOfWeek == s2.dayOfWeek && !(s1.endPeriod < s2.startPeriod || s1.startPeriod > s2.endPeriod)) {
-            conflictReason = 'Trùng lịch với "${existing.courseName}" vào Thứ ${s1.dayOfWeek} (Tiết ${s1.startPeriod}-${s1.endPeriod}).';
-            break;
-          }
-        }
-        if (conflictReason != null) break;
-      }
-      if (conflictReason != null) break;
-    }
-
-    if (conflictReason != null) {
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.event_busy, color: Color(0xFFDC2626)),
-              SizedBox(width: 8),
-              Text('Xung đột thời khóa biểu', style: TextStyle(fontSize: 15)),
-            ],
-          ),
-          content: Text(
-            'Không thể đăng ký lớp ${sec.id} vì $conflictReason\n\nVui lòng chọn lớp học phần khác hoặc điều chỉnh môn học trùng lịch.',
-            style: const TextStyle(fontSize: 12.5),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Đóng')),
-          ],
-        ),
-      );
-      return;
-    }
-
-    // 3. Đăng ký thành công
-    planner.selectSection(sec);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('✅ Đăng ký thành công lớp ${sec.id} (${course.name})!'),
-        backgroundColor: const Color(0xFF15803D),
-        duration: const Duration(seconds: 2),
       ),
     );
   }
 
-  // --- Sub-Tab 2: XEM TRƯỚC TKB & AI ---
-  Widget _buildPreviewAndAiSubTab(PlannerProvider planner, int totalCredits) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Dự kiến lịch học & Đánh giá từ AI',
-          style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
-        ),
-        const Text(
-          'Hệ thống AI phân tích tải học tập và kiểm tra quy chế tín chỉ',
-          style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
-        ),
-        const SizedBox(height: 10),
+  /// 2. SỬA MÔN HỌC (Edit Course)
+  void _showEditCourseDialog(Map<String, dynamic> course, int index) {
+    final nameCtrl = TextEditingController(text: course['name'] as String? ?? '');
+    final codeCtrl = TextEditingController(text: course['code'] as String? ?? '');
+    final creditsCtrl = TextEditingController(text: '${course['credits'] ?? 3.0}');
+    final groupCtrl = TextEditingController(text: course['group'] as String? ?? '01');
+    final classCtrl = TextEditingController(text: course['className'] as String? ?? 'K68CNTTF');
+    final scheduleCtrl = TextEditingController(text: course['schedule'] as String? ?? 'Thứ 2 (Tiết 1-4)');
+    final roomCtrl = TextEditingController(text: course['room'] as String? ?? 'Phòng 6.11');
+    final lecturerCtrl = TextEditingController(text: course['lecturer'] as String? ?? '');
+    final capacityCtrl = TextEditingController(text: '${course['capacity'] ?? 40}');
+    final remainingCtrl = TextEditingController(text: '${course['remaining'] ?? 35}');
 
-        // Mini preview table
-        _buildMiniPreviewTable(),
-        const SizedBox(height: 14),
-
-        // Thẻ đánh giá AI chi tiết
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: const Color(0xFFF8FAFC),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: const Color(0xFFE2E8F0)),
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: const [
+            Icon(Icons.edit_note, color: Color(0xFF2563EB), size: 24),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Chỉnh Sửa Thông Tin Môn Học',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Tên môn học (*)',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: codeCtrl,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: InputDecoration(
+                          labelText: 'Mã học phần (*)',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 90,
+                      child: TextField(
+                        controller: creditsCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        decoration: InputDecoration(
+                          labelText: 'Số TC (*)',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: groupCtrl,
+                        decoration: InputDecoration(
+                          labelText: 'Nhóm tổ',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: classCtrl,
+                        decoration: InputDecoration(
+                          labelText: 'Lớp học phần',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: scheduleCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Lịch học',
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: roomCtrl,
+                        decoration: InputDecoration(
+                          labelText: 'Phòng học',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: lecturerCtrl,
+                        decoration: InputDecoration(
+                          labelText: 'Giảng viên',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: capacityCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: 'Sĩ số tối đa',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: remainingCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: 'Còn lại',
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
-          child: Column(
-            children: [
-              _buildAiCheckRow(
-                icon: Icons.check_circle,
-                color: const Color(0xFF16A34A),
-                title: 'Kiểm tra xung đột thời gian',
-                desc: planner.hasErrors ? 'Phát hiện ${planner.errorCount} môn trùng lịch' : '0 môn trùng lịch (100% Khả thi)',
-              ),
-              const Divider(height: 16),
-              _buildAiCheckRow(
-                icon: (totalCredits >= 12 && totalCredits <= 24) ? Icons.check_circle : Icons.info,
-                color: (totalCredits >= 12 && totalCredits <= 24) ? const Color(0xFF16A34A) : const Color(0xFFF97316),
-                title: 'Quy chế tín chỉ ĐH Tây Nguyên (12 - 24 TC)',
-                desc: 'Đã chọn $totalCredits TC • ${(totalCredits >= 12 && totalCredits <= 24) ? "Đạt chuẩn quy chế" : "Cần đăng ký tối thiểu 12 TC"}',
-              ),
-              const Divider(height: 16),
-              _buildAiCheckRow(
-                icon: Icons.check_circle,
-                color: const Color(0xFF16A34A),
-                title: 'Điều kiện môn tiên quyết',
-                desc: 'Tất cả các môn đã chọn đều thỏa mãn điều kiện tiên quyết',
-              ),
-            ],
-          ),
         ),
-        const SizedBox(height: 14),
-
-        // Nút Xác nhận
-        SizedBox(
-          width: double.infinity,
-          height: 42,
-          child: ElevatedButton(
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Hủy', style: TextStyle(color: Color(0xFF64748B))),
+          ),
+          ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF1D4ED8),
+              backgroundColor: const Color(0xFF2563EB),
               foregroundColor: Colors.white,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
-            onPressed: () => _showConfirmRegistrationDialog(planner, totalCredits),
-            child: Text('Xác nhận Đăng ký ($totalCredits TC)', style: const TextStyle(fontWeight: FontWeight.bold)),
+            icon: const Icon(Icons.save, size: 16),
+            label: const Text('Cập Nhật', style: TextStyle(fontWeight: FontWeight.bold)),
+            onPressed: () {
+              final name = nameCtrl.text.trim();
+              final code = codeCtrl.text.trim().toUpperCase();
+              final credits = double.tryParse(creditsCtrl.text.trim()) ?? 3.0;
+              final oldCode = course['code'] as String;
+
+              if (name.isEmpty || code.isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Tên môn học và Mã học phần không được để trống!'),
+                    backgroundColor: Color(0xFFDC2626),
+                  ),
+                );
+                return;
+              }
+
+              setState(() {
+                course['name'] = name;
+                course['code'] = code;
+                course['credits'] = credits;
+                course['group'] = groupCtrl.text.trim();
+                course['className'] = classCtrl.text.trim();
+                course['schedule'] = scheduleCtrl.text.trim();
+                course['room'] = roomCtrl.text.trim();
+                course['lecturer'] = lecturerCtrl.text.trim();
+                course['capacity'] = int.tryParse(capacityCtrl.text.trim()) ?? 40;
+                course['remaining'] = int.tryParse(remainingCtrl.text.trim()) ?? 35;
+
+                // Nếu môn đang được đăng ký, cập nhật cả trong danh sách đã đăng ký
+                final regIdx = _registeredCourses.indexWhere((c) => c['code'] == oldCode);
+                if (regIdx != -1) {
+                  _registeredCourses[regIdx]['name'] = name;
+                  _registeredCourses[regIdx]['code'] = code;
+                  _registeredCourses[regIdx]['credits'] = credits;
+                  _registeredCourses[regIdx]['group'] = course['group'];
+                  _registeredCourses[regIdx]['className'] = course['className'];
+                  _registeredCourses[regIdx]['schedule'] = course['schedule'];
+                  _registeredCourses[regIdx]['room'] = course['room'];
+                  _registeredCourses[regIdx]['lecturer'] = course['lecturer'];
+                }
+
+                StorageService.saveAvailableCoursesForStudent(_activeStudentId, _availableRegistrationCourses);
+                StorageService.saveAvailableCourses(_availableRegistrationCourses);
+                StorageService.saveRegisteredCoursesForStudent(_activeStudentId, _registeredCourses);
+                StorageService.saveRegisteredCourses(_registeredCourses);
+              });
+
+              Navigator.pop(ctx);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text('✅ Đã cập nhật môn học "$name" ($code)!'),
+                  backgroundColor: const Color(0xFF2563EB),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            },
           ),
+        ],
+      ),
+    );
+  }
+
+  /// 3. XÓA MÔN HỌC (Delete Course)
+  void _confirmDeleteCourseDialog(Map<String, dynamic> course, int index) {
+    final name = course['name'] ?? 'môn học';
+    final code = course['code'] ?? '';
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: const [
+            Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626), size: 24),
+            SizedBox(width: 8),
+            Text(
+              'Xác Nhận Xóa Môn Học',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+            ),
+          ],
+        ),
+        content: Text(
+          'Bạn có chắc chắn muốn xóa môn học "$name" ($code) khỏi danh sách đăng ký tín chỉ không?\n\nNếu môn này đang được đăng ký, nó sẽ tự động bị hủy và trừ tín chỉ.',
+          style: const TextStyle(fontSize: 13, height: 1.4, color: Color(0xFF334155)),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Hủy', style: TextStyle(color: Color(0xFF64748B))),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            icon: const Icon(Icons.delete_forever, size: 16),
+            label: const Text('Xóa Ngay', style: TextStyle(fontWeight: FontWeight.bold)),
+            onPressed: () {
+              setState(() {
+                _availableRegistrationCourses.removeWhere((c) => c['code'] == code);
+                _registeredCourses.removeWhere((c) => c['code'] == code);
+                StorageService.saveAvailableCoursesForStudent(_activeStudentId, _availableRegistrationCourses);
+                StorageService.saveAvailableCourses(_availableRegistrationCourses);
+                StorageService.saveRegisteredCoursesForStudent(_activeStudentId, _registeredCourses);
+                StorageService.saveRegisteredCourses(_registeredCourses);
+              });
+              Navigator.pop(ctx);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text('🗑️ Đã xóa môn học "$name" ($code) khỏi danh sách!'),
+                  backgroundColor: const Color(0xFFDC2626),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showRegistrationFilterSheet(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Bộ lọc môn học',
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                        ),
+                        IconButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          icon: const Icon(Icons.close, size: 20),
+                        ),
+                      ],
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.list_alt, color: Color(0xFF2563EB)),
+                      title: const Text('Tất cả môn học (10 môn)'),
+                      trailing: _filterOnlySelected == null ? const Icon(Icons.check, color: Color(0xFF2563EB)) : null,
+                      onTap: () {
+                        setState(() {
+                          _filterOnlySelected = null;
+                          _registrationTabMode = 0;
+                        });
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.check_box, color: Color(0xFF16A34A)),
+                      title: Text('Chỉ môn đã đăng ký (${_registeredCourses.length} môn • ${_totalRegisteredCredits.toStringAsFixed(1)} TC)'),
+                      trailing: _filterOnlySelected == true ? const Icon(Icons.check, color: Color(0xFF16A34A)) : null,
+                      onTap: () {
+                        setState(() {
+                          _filterOnlySelected = true;
+                          _registrationTabMode = 0;
+                        });
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.check_box_outline_blank, color: Color(0xFF64748B)),
+                      title: Text('Chỉ môn chưa đăng ký (${_availableRegistrationCourses.length - _registeredCourses.length} môn)'),
+                      trailing: _filterOnlySelected == false ? const Icon(Icons.check, color: Color(0xFF64748B)) : null,
+                      onTap: () {
+                        setState(() {
+                          _filterOnlySelected = false;
+                          _registrationTabMode = 0;
+                        });
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.table_chart_outlined, color: Color(0xFF0D9488)),
+                      title: const Text('Bảng Cổng Đào Tạo E-learning (t3.png)'),
+                      onTap: () {
+                        setState(() => _registrationTabMode = 1);
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.assignment_turned_in_outlined, color: Color(0xFFEA580C)),
+                      title: const Text('Chi tiết 8 cột học phần đã ĐK (t4.png)'),
+                      onTap: () {
+                        setState(() => _registrationTabMode = 2);
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// CHẾ ĐỘ XEM 2: BẢNG CỔNG ĐÀO TẠO E-LEARNING (Khớp 100% t3.png)
+  Widget _buildPortalTableView() {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFBAE6FD)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.02),
+            blurRadius: 4,
+            offset: const Offset(0, 1),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Header Bảng Cổng Đào Tạo (Khớp t3.png)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            decoration: const BoxDecoration(
+              color: Color(0xFFDDF4F8), // Xanh lơ nhạt chuẩn t3.png
+              borderRadius: BorderRadius.vertical(top: Radius.circular(11)),
+            ),
+            child: Row(
+              children: const [
+                SizedBox(
+                  width: 22,
+                  child: Text('#', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF0F172A))),
+                ),
+                Expanded(
+                  child: Text('Học phần', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF0F172A))),
+                ),
+                SizedBox(
+                  width: 92,
+                  child: Center(
+                    child: Text('Trạng thái', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11.5, color: Color(0xFF0F172A))),
+                  ),
+                ),
+                SizedBox(
+                  width: 76,
+                  child: Center(
+                    child: Text('Hành động', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11.5, color: Color(0xFF0F172A))),
+                  ),
+                ),
+                SizedBox(
+                  width: 48,
+                  child: Center(
+                    child: Text('Sửa/Xóa', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 10.5, color: Color(0xFF0F172A))),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // Danh sách các hàng học phần
+          ...List.generate(_availableRegistrationCourses.length, (idx) {
+            final c = _availableRegistrationCourses[idx];
+            final code = c['code'] as String;
+            final isRegistered = _isCourseRegistered(code);
+            final credits = (c['credits'] as num? ?? 2.0).toInt();
+
+            return Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              decoration: BoxDecoration(
+                color: idx.isEven ? Colors.white : const Color(0xFFF8FAFC),
+                border: const Border(
+                  bottom: BorderSide(color: Color(0xFFF1F5F9), width: 1.0),
+                ),
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 22,
+                    child: Text(
+                      '${idx + 1}',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF475569)),
+                    ),
+                  ),
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => _showCourseDetailModal(context, c),
+                      child: Text(
+                        '${c['name']} ($credits TC)',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 92,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3.5),
+                        decoration: BoxDecoration(
+                          color: isRegistered ? const Color(0xFF15803D) : const Color(0xFF475569),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (isRegistered) ...[
+                              const Icon(Icons.check, size: 11, color: Colors.white),
+                              const SizedBox(width: 2),
+                            ],
+                            Text(
+                              isRegistered ? 'Đã Đăng Ký' : 'Chưa Đăng Ký',
+                              style: const TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 76,
+                    child: Center(
+                      child: InkWell(
+                        onTap: () => _toggleCourseRegistration(c),
+                        child: Text(
+                          isRegistered ? 'Hủy Đăng ký' : 'Đăng ký',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: isRegistered ? const Color(0xFFDC2626) : const Color(0xFF2563EB),
+                            decoration: TextDecoration.underline,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  // Nút Sửa ✏️ & Xóa 🗑️ (Khớp CRUD)
+                  SizedBox(
+                    width: 48,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        InkWell(
+                          onTap: () => _showEditCourseDialog(c, idx),
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.edit_outlined, size: 16, color: Color(0xFF2563EB)),
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        InkWell(
+                          onTap: () => _confirmDeleteCourseDialog(c, idx),
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.delete_outline_rounded, size: 16, color: Color(0xFFDC2626)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  /// CHẾ ĐỘ XEM 3: THÔNG TIN HỌC PHẦN ĐÃ ĐĂNG KÝ HỌC (Khớp 100% Phần mềm ĐKHP trường & t4.png)
+  Widget _buildRegisteredCoursesDetailView() {
+    double totalCredits = 0;
+    int totalTheory = 0;
+    int totalPractice = 0;
+    int totalInternship = 0;
+    int totalExam = 0;
+
+    for (final reg in _registeredCourses) {
+      totalCredits += (reg['credits'] as num? ?? 0.0).toDouble();
+      totalTheory += (reg['theory'] as int? ?? 20);
+      totalPractice += (reg['practice'] as int? ?? 10);
+      totalInternship += (reg['internship'] as int? ?? 0);
+      totalExam += (reg['examPeriods'] as int? ?? 2);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // BẢNG CHUẨN 100% PHẦN MỀM ĐKHP ĐH TÂY NGUYÊN (Khớp 100% Ảnh người dùng)
+        _buildOfficialSoftwareRegisteredTable(),
+
+        const SizedBox(height: 12),
+
+        // Tiêu đề to màu xanh chuẩn t4.png
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 8),
+          child: Text(
+            'Chi tiết số tiết & hình thức thi học phần đã đăng ký',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+              color: Color(0xFF1D4ED8),
+            ),
+          ),
+        ),
+
+        // BẢNG 1: Năm học 2026 - 2027 | Học Kỳ 1 (Học phần sinh viên đã đăng ký)
+        _buildSemesterRegisteredTable(
+          title: 'Năm học 2026 - 2027 | Học Kỳ 1',
+          items: _registeredCourses,
+          totalCredits: totalCredits,
+          totalTheory: totalTheory,
+          totalPractice: totalPractice,
+          totalInternship: totalInternship,
+          totalExam: totalExam,
+        ),
+
+        const SizedBox(height: 16),
+
+        // BẢNG 2: Năm học 2025 - 2026 | Học Kỳ 2 (Lịch sử các học phần đã hoàn thành khớp nửa dưới t4.png)
+        _buildSemesterRegisteredTable(
+          title: 'Năm học 2025 - 2026 | Học Kỳ 2',
+          items: [
+            {'name': 'Giáo dục quốc phòng - An ninh', 'credits': 3.0, 'theory': 36, 'practice': 35, 'internship': 0, 'examPeriods': 4, 'isCondition': true},
+            {'name': 'Tiếng Anh', 'credits': 4.0, 'theory': 42, 'practice': 72, 'internship': 0, 'examPeriods': 6, 'isCondition': false},
+            {'name': 'Tin Học', 'credits': 3.0, 'theory': 15, 'practice': 58, 'internship': 0, 'examPeriods': 2, 'isCondition': false},
+            {'name': 'Pháp luật', 'credits': 2.0, 'theory': 18, 'practice': 10, 'internship': 0, 'examPeriods': 2, 'isCondition': false},
+            {'name': 'Giáo dục thể chất', 'credits': 2.0, 'theory': 5, 'practice': 51, 'internship': 0, 'examPeriods': 4, 'isCondition': true},
+            {'name': 'Chính trị', 'credits': 5.0, 'theory': 41, 'practice': 29, 'internship': 0, 'examPeriods': 5, 'isCondition': false},
+          ],
+          totalCredits: 19.0,
+          totalTheory: 157,
+          totalPractice: 255,
+          totalInternship: 0,
+          totalExam: 23,
         ),
       ],
     );
   }
 
-  Widget _buildAiCheckRow({
-    required IconData icon,
-    required Color color,
-    required String title,
-    required String desc,
-  }) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(icon, size: 18, color: color),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(title, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
-              Text(desc, style: const TextStyle(fontSize: 11, color: Color(0xFF475569))),
-            ],
+  /// BẢNG KHỚP 100% PHẦN MỀM ĐKHP ĐH TÂY NGUYÊN (Khớp ảnh 1 người dùng)
+  Widget _buildOfficialSoftwareRegisteredTable() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFF94A3B8)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 4,
+            offset: const Offset(0, 1),
           ),
-        ),
-      ],
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Tiêu đề tím chuẩn 100% Phần mềm ĐKHP ĐH Tây Nguyên
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 12),
+            decoration: const BoxDecoration(
+              color: Color(0xFFFDF4FF),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
+              border: Border(bottom: BorderSide(color: Color(0xFFF0ABFC))),
+            ),
+            child: const Text(
+              'DANH SÁCH HỌC PHẦN ĐÃ ĐĂNG KÝ',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w900,
+                color: Color(0xFF86198F),
+                letterSpacing: 0.5,
+              ),
+            ),
+          ),
+
+          // Bảng ngang cuộn mượt mà
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: DataTable(
+              headingRowHeight: 34,
+              dataRowMinHeight: 32,
+              dataRowMaxHeight: 40,
+              horizontalMargin: 8,
+              columnSpacing: 10,
+              headingRowColor: WidgetStateProperty.all(const Color(0xFFDDF4F8)),
+              border: TableBorder.all(color: const Color(0xFF94A3B8), width: 0.7),
+              columns: const [
+                DataColumn(label: Text('TT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Mã Lớp HP', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Tên học phần', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Tên lớp', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Ngày Insert', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Trạng thái', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('CVHT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Ngày', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+                DataColumn(label: Text('Chính thức', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Color(0xFF0F172A)))),
+              ],
+              rows: List.generate(_registeredCourses.length, (i) {
+                final c = _registeredCourses[i];
+                final code = c['code'] as String? ?? '';
+                final classId = c['classId'] as String? ?? '${code}_${74290 + i}';
+                final name = c['name'] as String? ?? '';
+                final className = c['className'] as String? ?? 'Công nghệ thông tin K23 (67/130)';
+                final insertDate = c['insertDate'] as String? ?? '7/14/2026 9';
+                final status = c['status'] as String? ?? 'Mở';
+                final cvht = c['cvht'] as bool? ?? true;
+                final date = c['date'] as String? ?? '20260717 0';
+                final official = c['official'] as String? ?? 'Rồi';
+
+                return DataRow(
+                  color: WidgetStateProperty.all(i.isEven ? Colors.white : const Color(0xFFF8FAFC)),
+                  cells: [
+                    DataCell(Text('${i + 1}', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
+                    DataCell(Text(classId, style: const TextStyle(fontSize: 11, color: Color(0xFF1D4ED8), fontWeight: FontWeight.w600))),
+                    DataCell(Text(name, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
+                    DataCell(Text(className, style: const TextStyle(fontSize: 10.5))),
+                    DataCell(Text(insertDate, style: const TextStyle(fontSize: 10))),
+                    DataCell(Text(status, style: const TextStyle(fontSize: 10.5, color: Color(0xFF059669), fontWeight: FontWeight.w600))),
+                    DataCell(Center(
+                      child: Icon(
+                        cvht ? Icons.check_box_rounded : Icons.check_box_outline_blank,
+                        size: 16,
+                        color: cvht ? const Color(0xFF059669) : const Color(0xFF94A3B8),
+                      ),
+                    )),
+                    DataCell(Text(date, style: const TextStyle(fontSize: 10))),
+                    DataCell(Text(official, style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Color(0xFF0284C7)))),
+                  ],
+                );
+              }),
+            ),
+          ),
+
+          // Footer chuẩn ảnh: "Tổng số tín chỉ đăng ký: 20"
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: const BoxDecoration(
+              color: Color(0xFFF1F5F9),
+              borderRadius: BorderRadius.vertical(bottom: Radius.circular(9)),
+              border: Border(top: BorderSide(color: Color(0xFFCBD5E1))),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                RichText(
+                  text: TextSpan(
+                    style: const TextStyle(fontSize: 13, color: Color(0xFF0F172A)),
+                    children: [
+                      const TextSpan(text: 'Tổng số tín chỉ đăng ký: ', style: TextStyle(fontWeight: FontWeight.bold)),
+                      TextSpan(
+                        text: '${_totalRegisteredCredits.toInt()}',
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w900,
+                          color: Color(0xFFDC2626),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFDCFCE7),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: const Color(0xFF86EFAC)),
+                  ),
+                  child: Text(
+                    '${_registeredCourses.length} môn • Đạt chuẩn',
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF166534)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Bảng hiển thị học phần đăng ký của 1 học kỳ chuẩn 8 cột theo t4.png
+  Widget _buildSemesterRegisteredTable({
+    required String title,
+    required List<Map<String, dynamic>> items,
+    required double totalCredits,
+    required int totalTheory,
+    required int totalPractice,
+    required int totalInternship,
+    required int totalExam,
+  }) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFCBD5E1)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.02),
+            blurRadius: 4,
+            offset: const Offset(0, 1),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Banner xanh đậm chuẩn t4.png
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+            decoration: const BoxDecoration(
+              color: Color(0xFF1D4ED8),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
+            ),
+            child: Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.bold,
+                color: Colors.white,
+              ),
+            ),
+          ),
+
+          // Subtitle in nghiêng chuẩn t4.png
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            color: const Color(0xFFF8FAFC),
+            child: const Text(
+              'Danh sách các Học phần đã đăng ký trong kỳ',
+              style: TextStyle(
+                fontSize: 11,
+                fontStyle: FontStyle.italic,
+                color: Color(0xFF334155),
+              ),
+            ),
+          ),
+
+          // Bảng ngang 8 cột hỗ trợ cuộn mượt mà
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: DataTable(
+              headingRowHeight: 40,
+              dataRowMinHeight: 38,
+              dataRowMaxHeight: 48,
+              horizontalMargin: 8,
+              columnSpacing: 12,
+              headingRowColor: WidgetStateProperty.all(const Color(0xFFF1F5F9)),
+              border: TableBorder.all(color: const Color(0xFFE2E8F0), width: 0.8),
+              columns: const [
+                DataColumn(label: Text('STT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Học Phần', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Số TC', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Tiết LT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Tiết TH', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Tiết TT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Tiết KT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                DataColumn(label: Text('Môn ĐK', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+              ],
+              rows: [
+                if (items.isEmpty)
+                  const DataRow(
+                    cells: [
+                      DataCell(Text('-')),
+                      DataCell(Text('Chưa có học phần nào được đăng ký trong kỳ', style: TextStyle(fontStyle: FontStyle.italic, color: Color(0xFF94A3B8)))),
+                      DataCell(Text('-')),
+                      DataCell(Text('-')),
+                      DataCell(Text('-')),
+                      DataCell(Text('-')),
+                      DataCell(Text('-')),
+                      DataCell(Text('-')),
+                    ],
+                  )
+                else
+                  ...List.generate(items.length, (idx) {
+                    final item = items[idx];
+                    final isCondition = item['isCondition'] == true;
+                    final credits = (item['credits'] as num? ?? 2.0).toInt();
+
+                    return DataRow(
+                      cells: [
+                        DataCell(Center(child: Text('${idx + 1}', style: const TextStyle(fontSize: 11)))),
+                        DataCell(
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 160),
+                            child: Text(
+                              item['name'] as String? ?? '',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ),
+                        DataCell(Center(child: Text('$credits', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)))),
+                        DataCell(Center(child: Text('${item['theory'] ?? 20}', style: const TextStyle(fontSize: 11)))),
+                        DataCell(Center(child: Text('${item['practice'] ?? 10}', style: const TextStyle(fontSize: 11)))),
+                        DataCell(Center(child: Text('${item['internship'] ?? 0}', style: const TextStyle(fontSize: 11)))),
+                        DataCell(Center(child: Text('${item['examPeriods'] ?? 2}', style: const TextStyle(fontSize: 11)))),
+                        DataCell(
+                          Center(
+                            child: isCondition
+                                ? const Icon(Icons.check_circle, size: 15, color: Color(0xFF2563EB))
+                                : const SizedBox.shrink(),
+                          ),
+                        ),
+                      ],
+                    );
+                  }),
+
+                // Hàng tổng hợp ở chân bảng (Khớp 100% t4.png)
+                DataRow(
+                  color: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
+                  cells: [
+                    const DataCell(SizedBox.shrink()),
+                    const DataCell(
+                      Text('Tổng hợp', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+                    ),
+                    DataCell(Center(child: Text(totalCredits.toStringAsFixed(0), style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF2563EB))))),
+                    DataCell(Center(child: Text(totalTheory.toString(), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)))),
+                    DataCell(Center(child: Text('$totalPractice', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)))),
+                    DataCell(Center(child: Text('$totalInternship', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)))),
+                    DataCell(Center(child: Text('$totalExam', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)))),
+                    const DataCell(SizedBox.shrink()),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Hiển thị hộp thoại xem chi tiết môn học khi bấm biểu tượng mũi tên
+  void _showCourseDetailModal(BuildContext context, Map<String, dynamic> course) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StatefulBuilder(
+        builder: (modalCtx, setModalState) {
+          final currentlyRegistered = _isCourseRegistered(course['code'] as String);
+          return Container(
+            padding: const EdgeInsets.all(20),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        course['name'] as String? ?? '',
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Color(0xFF64748B)),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                  ],
+                ),
+                Text(
+                  'Mã học phần: ${course['code']}',
+                  style: const TextStyle(fontSize: 12, color: Color(0xFF2563EB), fontWeight: FontWeight.bold),
+                ),
+                const Divider(height: 24),
+                _buildCourseDetailRow(Icons.numbers, 'Số tín chỉ', '${course['credits']} TC'),
+                _buildCourseDetailRow(Icons.group_work_outlined, 'Nhóm tổ', '${course['group'] ?? '01'}'),
+                _buildCourseDetailRow(Icons.school_outlined, 'Lớp sinh viên', '${course['className'] ?? 'K68CNTTF'}'),
+                _buildCourseDetailRow(Icons.person_outline, 'Giảng viên', '${course['lecturer'] ?? 'Đang cập nhật'}'),
+                _buildCourseDetailRow(Icons.meeting_room_outlined, 'Phòng học', '${course['room'] ?? 'P.Lab'}'),
+                _buildCourseDetailRow(Icons.calendar_today_outlined, 'Lịch học', '${course['schedule'] ?? 'Theo lịch'}'),
+                _buildCourseDetailRow(Icons.people_outline, 'Sĩ số / Còn lại', '${course['capacity']} / ${course['remaining']} chỗ'),
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  height: 44,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: currentlyRegistered ? const Color(0xFFDC2626) : const Color(0xFF1D4ED8),
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                    ),
+                    icon: Icon(currentlyRegistered ? Icons.delete_outline : Icons.check_circle_outline, size: 18),
+                    label: Text(
+                      currentlyRegistered ? 'Hủy đăng ký môn học này' : 'Xác nhận đăng ký môn học này',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    onPressed: () {
+                      _toggleCourseRegistration(course);
+                      setModalState(() {});
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildCourseDetailRow(IconData icon, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Icon(icon, size: 16, color: const Color(0xFF64748B)),
+          const SizedBox(width: 8),
+          Text('$label: ', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
   int _calculateSelectedCredits() {
-    int total = 0;
-    if (_selectedCourseIds.contains('ktpm')) total += 3;
-    if (_selectedCourseIds.contains('ttnt')) total += 3;
-    if (_selectedCourseIds.contains('theduc')) total += 1;
-    return total;
+    return _totalRegisteredCredits.toInt();
   }
 
-  bool _matchesSearch(String title) {
-    if (_searchRegistrationText.isEmpty) return true;
-    return title.toLowerCase().contains(_searchRegistrationText.toLowerCase());
-  }
-
-  Widget _buildRegisteredCourseItem({
-    required String id,
-    required String title,
-    required int credits,
-  }) {
-    final isChecked = _selectedCourseIds.contains(id);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF8FAFC),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-      ),
-      child: Row(
-        children: [
-          // Checkbox xanh
-          InkWell(
-            onTap: () {
-              setState(() {
-                if (isChecked) {
-                  _selectedCourseIds.remove(id);
-                } else {
-                  _selectedCourseIds.add(id);
-                }
-              });
-            },
-            child: Container(
-              width: 18,
-              height: 18,
-              decoration: BoxDecoration(
-                color: isChecked ? const Color(0xFF1D4ED8) : Colors.white,
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                  color: isChecked ? const Color(0xFF1D4ED8) : const Color(0xFF94A3B8),
-                  width: 1.5,
-                ),
-              ),
-              child: isChecked
-                  ? const Icon(Icons.check, size: 13, color: Colors.white)
-                  : null,
-            ),
-          ),
-          const SizedBox(width: 10),
-
-          // Tên môn học
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF0F172A),
-                  ),
-                ),
-                Text(
-                  '$credits TC',
-                  style: const TextStyle(
-                    fontSize: 10.5,
-                    color: Color(0xFF64748B),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Số tín chỉ bên phải
-          Text(
-            '$credits TC',
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-              color: Color(0xFF334155),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // Mini table preview
-  Widget _buildMiniPreviewTable() {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-      ),
-      child: Column(
-        children: [
-          // Header
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            decoration: const BoxDecoration(
-              color: Color(0xFFF8FAFC),
-              border: Border(bottom: BorderSide(color: Color(0xFFE2E8F0))),
-            ),
-            child: Row(
-              children: const [
-                SizedBox(width: 36, child: Text('07:00', textAlign: TextAlign.center, style: TextStyle(fontSize: 8.5, color: Color(0xFF94A3B8)))),
-                Expanded(child: Text('T2', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold))),
-                Expanded(child: Text('T3', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold))),
-                Expanded(child: Text('T4', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold))),
-                Expanded(child: Text('T5', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold))),
-                Expanded(child: Text('T6', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold))),
-                Expanded(child: Text('T7', textAlign: TextAlign.center, style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold))),
-              ],
-            ),
-          ),
-          // Row 1-3
-          SizedBox(
-            height: 32,
-            child: Row(
-              children: [
-                const SizedBox(width: 36, child: Center(child: Text('1-3', style: TextStyle(fontSize: 8.5, color: Color(0xFF64748B))))),
-                Expanded(child: _buildMiniChip('Kỹ thuật\nphần mềm', const Color(0xFFFFEDD5), const Color(0xFFEA580C))),
-                const Expanded(child: SizedBox.shrink()),
-                const Expanded(child: SizedBox.shrink()),
-                Expanded(child: _buildMiniChip('Trí tuệ\nnhân tạo', const Color(0xFFEDE9FE), const Color(0xFF7C3AED))),
-                Expanded(child: _buildMiniChip('Phân\ntích HT', const Color(0xFFFFE4E6), const Color(0xFFE11D48))),
-                const Expanded(child: SizedBox.shrink()),
-              ],
-            ),
-          ),
-          const Divider(height: 1, color: Color(0xFFE2E8F0)),
-          // Row 4-6
-          SizedBox(
-            height: 32,
-            child: Row(
-              children: [
-                const SizedBox(width: 36, child: Center(child: Text('4-6', style: TextStyle(fontSize: 8.5, color: Color(0xFF64748B))))),
-                const Expanded(child: SizedBox.shrink()),
-                Expanded(child: _buildMiniChip('Trí tuệ\nnhân tạo', const Color(0xFFEDE9FE), const Color(0xFF7C3AED))),
-                const Expanded(child: SizedBox.shrink()),
-                Expanded(child: _buildMiniChip('Thể\ndục', const Color(0xFFDCFCE7), const Color(0xFF16A34A))),
-                Expanded(child: _buildMiniChip('Cơ sở\ndữ liệu', const Color(0xFFE0F2FE), const Color(0xFF0284C7))),
-                const Expanded(child: SizedBox.shrink()),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildMiniChip(String label, Color bg, Color textCol) {
-    return Container(
-      margin: const EdgeInsets.all(1.5),
-      padding: const EdgeInsets.all(1),
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(3)),
-      child: Center(
-        child: Text(
-          label,
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 7.5, fontWeight: FontWeight.bold, color: textCol, height: 1.1),
-        ),
-      ),
-    );
-  }
-
+  // ===========================================================================
   // ===========================================================================
   // MÀN HÌNH ĐIỆN THOẠI DUY NHẤT TƯƠNG TÁC (CHUYỂN 5 TABS)
   // ===========================================================================
@@ -3382,210 +4608,554 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     }
   }
 
-  // --- Màn hình Tab 4: Điểm (Chuẩn xác theo từng mã sinh viên) ---
+  // --- Màn hình Tab 4: Điểm (Chuẩn xác 100% API & Crawler Cổng TTN - Smart_Campus) ---
   Widget _buildGradesPhoneScreen({bool allowNav = false}) {
-    final planner = context.watch<PlannerProvider>();
-    final gpa = TTNDatabase.calculateGpaForStudent(_activeStudentId);
-    final results = TTNDatabase.getSemesterResultsTableForStudent(
-      _activeStudentId,
-      planner.activePlan.selectedSections.values.toList(),
-    );
+    final res = _gradesResult;
+    final summary = res != null
+        ? (_selectedGradeSemester == 'Tất cả'
+            ? res.summary
+            : (res.semesterStats[_selectedGradeSemester] ?? res.summary))
+        : GradeSummaryStats.empty();
 
-    String gpaRanking = 'Khá';
-    if (gpa >= 3.6) {
-      gpaRanking = 'Xuất sắc';
-    } else if (gpa >= 3.2) {
-      gpaRanking = 'Giỏi';
-    } else if (gpa >= 2.5) {
-      gpaRanking = 'Khá';
-    } else if (gpa >= 2.0) {
-      gpaRanking = 'Trung bình';
-    } else {
-      gpaRanking = 'Yếu';
-    }
+    final rawList = res?.items ?? [];
+    final filteredList = rawList.where((item) {
+      final matchSem = _selectedGradeSemester == 'Tất cả' || item.semesterLabel == _selectedGradeSemester;
+      final matchQuery = _searchGradeText.isEmpty ||
+          item.name.toLowerCase().contains(_searchGradeText.toLowerCase()) ||
+          item.code.toLowerCase().contains(_searchGradeText.toLowerCase());
+      return matchSem && matchQuery;
+    }).toList();
+
+    final semesters = res?.semesters ?? ['Tất cả'];
 
     return Scaffold(
-      backgroundColor: Colors.white,
+      backgroundColor: const Color(0xFFF8FAFC),
       body: SafeArea(
-        top: false,
         child: Column(
           children: [
-            _buildStatusBar(),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+            // Header: Tiêu đề, Mã SV và nút Đổi SV + Nút Đồng bộ lại từ Web TTN
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              color: Colors.white,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Kết quả học tập & Điểm số',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Color(0xFF0F172A)),
-                      ),
-                      Text(
-                        '$_currentStudentName ($_activeStudentId)',
-                        style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
-                      ),
-                    ],
-                  ),
-                  InkWell(
-                    onTap: () => _showStudentSelectionSheet(context),
-                    borderRadius: BorderRadius.circular(16),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFEFF6FF),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: const Color(0xFFBFDBFE)),
-                      ),
-                      child: const Row(
-                        children: [
-                          Icon(Icons.swap_horiz, size: 14, color: Color(0xFF1D4ED8)),
-                          SizedBox(width: 4),
-                          Text('Đổi SV', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF1D4ED8))),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.symmetric(horizontal: 18),
-                children: [
-                  // Thẻ tóm tắt GPA chuẩn xác theo Cổng TTN
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF1D4ED8), Color(0xFF3B82F6)],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Điểm trung bình tích lũy (TBCTL Hệ 4)', style: TextStyle(color: Colors.white70, fontSize: 12)),
-                        const SizedBox(height: 4),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.baseline,
-                          textBaseline: TextBaseline.alphabetic,
-                          children: [
-                            Text(
-                              gpa.toStringAsFixed(2),
-                              style: const TextStyle(color: Colors.white, fontSize: 32, fontWeight: FontWeight.w900),
-                            ),
-                            const Text(' / 4.0', style: TextStyle(color: Colors.white70, fontSize: 14)),
-                            const Spacer(),
-                            Chip(
-                              label: Text(
-                                'Xếp loại: $gpaRanking',
-                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF1D4ED8)),
-                              ),
-                              backgroundColor: Colors.white,
-                            ),
-                          ],
+                        const Text(
+                          'Kết quả học tập & Điểm số',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Color(0xFF0F172A)),
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 2),
                         Text(
-                          'Sinh viên: $_currentStudentName • Khóa $_currentStudentCohort $_currentStudentMajor',
-                          style: const TextStyle(color: Colors.white, fontSize: 11.5),
+                          '${res?.fullName ?? _currentStudentName} ($_activeStudentId)',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
                   Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text(
-                        'Điểm Học kỳ 1 (2026 - 2027)',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                      // Nút làm mới bảng điểm từ web trường
+                      InkWell(
+                        onTap: _isLoadingGrades ? null : () => _fetchStudentGrades(_activeStudentId, forceReload: true),
+                        borderRadius: BorderRadius.circular(16),
+                        child: Container(
+                          padding: const EdgeInsets.all(7),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEFF6FF),
+                            shape: BoxShape.circle,
+                            border: Border.all(color: const Color(0xFFBFDBFE)),
+                          ),
+                          child: _isLoadingGrades
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF1D4ED8)),
+                                )
+                              : const Icon(Icons.sync_rounded, size: 16, color: Color(0xFF1D4ED8)),
+                        ),
                       ),
-                      Text(
-                        '${results.length} môn học',
-                        style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                      const SizedBox(width: 8),
+
+                      // Nút đổi sinh viên
+                      InkWell(
+                        onTap: () => _showStudentSelectionSheet(context),
+                        borderRadius: BorderRadius.circular(16),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEFF6FF),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: const Color(0xFFBFDBFE)),
+                          ),
+                          child: const Row(
+                            children: [
+                              Icon(Icons.swap_horiz, size: 14, color: Color(0xFF1D4ED8)),
+                              SizedBox(width: 4),
+                              Text('Đổi SV', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF1D4ED8))),
+                            ],
+                          ),
+                        ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 8),
+                ],
+              ),
+            ),
 
-                  ...results.map((r) {
-                    final subjectName = r['name'] as String? ?? '';
-                    final bp = r['boPhan'] as String? ?? '';
-                    final thi1 = r['thi1'] as String? ?? '';
-                    final diemMax = r['diemMax'] as String? ?? '';
-                    final diemChu = r['diemChu'] as String? ?? 'X';
+            const Divider(height: 1, color: Color(0xFFE2E8F0)),
 
-                    String markDisplay = diemMax.isNotEmpty ? diemMax : (bp.isNotEmpty ? 'BP: $bp' : 'Đang học');
-
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      padding: const EdgeInsets.all(12),
+            Expanded(
+              child: RefreshIndicator(
+                onRefresh: () => _fetchStudentGrades(_activeStudentId, forceReload: true),
+                color: const Color(0xFF1D4ED8),
+                child: ListView(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  children: [
+                    // THẺ HERO DASHBOARD: Khớp 100% GradesWidget Smart_Campus
+                    Container(
+                      padding: const EdgeInsets.all(16),
                       decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                        gradient: const LinearGradient(
+                          colors: [Color(0xFF0F172A), Color(0xFF1E293B)],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                        borderRadius: BorderRadius.circular(18),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.08),
+                            blurRadius: 10,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
                       ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  subjectName,
-                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A)),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  'Mã HP: ${r["code"]} • Lớp: ${r["className"]}',
-                                  style: const TextStyle(fontSize: 10.5, color: Color(0xFF64748B)),
-                                ),
-                                if (bp.isNotEmpty || thi1.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 2),
-                                    child: Text(
-                                      'Điểm BP: ${bp.isNotEmpty ? bp : "-"} | Điểm Thi: ${thi1.isNotEmpty ? thi1 : "Chưa thi"}',
-                                      style: const TextStyle(fontSize: 11, color: Color(0xFF2563EB), fontWeight: FontWeight.w500),
+                          // Header Hero: Tên trường & Chấm xanh
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: const BoxDecoration(
+                                      color: Color(0xFF10B981),
+                                      shape: BoxShape.circle,
                                     ),
                                   ),
-                              ],
-                            ),
+                                  const SizedBox(width: 6),
+                                  const Text(
+                                    'ĐH TÂY NGUYÊN • ĐIỂM TÍCH LŨY',
+                                    style: TextStyle(
+                                      color: Color(0xFF94A3B8),
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 0.5,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              Text(
+                                _selectedGradeSemester,
+                                style: const TextStyle(
+                                  color: Color(0xFF60A5FA),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
                           ),
+
+                          const SizedBox(height: 12),
+
+                          // Điểm số GPA Hệ 4 & Hệ 10
                           Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
-                              Text(markDisplay, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF1D4ED8))),
-                              const SizedBox(width: 8),
+                              // Cột trái: ĐIỂM TBCTL (HỆ 4)
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'ĐIỂM TBCTL (HỆ 4)',
+                                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10, fontWeight: FontWeight.bold),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                                    textBaseline: TextBaseline.alphabetic,
+                                    children: [
+                                      Text(
+                                        summary.gpa4.toStringAsFixed(2),
+                                        style: const TextStyle(
+                                          color: Color(0xFFFBBF24), // Màu vàng nổi bật chuẩn Smart_Campus
+                                          fontSize: 32,
+                                          fontWeight: FontWeight.w900,
+                                        ),
+                                      ),
+                                      const Text(
+                                        ' / 4.0',
+                                        style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+
+                              // Cột giữa: ĐIỂM HỆ 10
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'ĐIỂM HỆ 10',
+                                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 10, fontWeight: FontWeight.bold),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.baseline,
+                                    textBaseline: TextBaseline.alphabetic,
+                                    children: [
+                                      Text(
+                                        summary.gpa10.toStringAsFixed(2),
+                                        style: const TextStyle(
+                                          color: Color(0xFF38BDF8), // Màu cyan chuẩn Smart_Campus
+                                          fontSize: 24,
+                                          fontWeight: FontWeight.w900,
+                                        ),
+                                      ),
+                                      const Text(
+                                        ' / 10',
+                                        style: TextStyle(color: Color(0xFF64748B), fontSize: 12, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+
+                              // Cột phải: Xếp loại học lực
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                 decoration: BoxDecoration(
-                                  color: diemChu == 'X' ? const Color(0xFFF1F5F9) : const Color(0xFFDBEAFE),
-                                  borderRadius: BorderRadius.circular(6),
+                                  color: summary.rankColor.withValues(alpha: 0.15),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: summary.rankColor.withValues(alpha: 0.4)),
                                 ),
                                 child: Text(
-                                  diemChu,
+                                  summary.academicRank,
                                   style: TextStyle(
+                                    color: summary.rankColor,
                                     fontSize: 12,
                                     fontWeight: FontWeight.bold,
-                                    color: diemChu == 'X' ? const Color(0xFF64748B) : const Color(0xFF1E40AF),
                                   ),
                                 ),
                               ),
                             ],
                           ),
+
+                          const SizedBox(height: 14),
+                          const Divider(height: 1, color: Color(0xFF334155)),
+                          const SizedBox(height: 10),
+
+                          // Tín chỉ tích lũy & Trạng thái môn
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                'Tích lũy: ${summary.accumulatedCredits.toStringAsFixed(0)} TC',
+                                style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5, fontWeight: FontWeight.bold),
+                              ),
+                              Text(
+                                'Đang học: ${summary.inProgressCredits.toStringAsFixed(0)} TC',
+                                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+                              ),
+                              Text(
+                                'Đã đạt: ${summary.passedCourses} môn',
+                                style: const TextStyle(color: Color(0xFF10B981), fontSize: 11.5, fontWeight: FontWeight.bold),
+                              ),
+                            ],
+                          ),
                         ],
                       ),
-                    );
-                  }),
-                ],
+                    ),
+
+                    // THÔNG TIN HỌC PHÍ (Nếu có trên Cổng TTN)
+                    if (res != null && res.tuition.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF0FDF4),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFBBF7D0)),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.receipt_long_rounded, color: Color(0xFF16A34A), size: 20),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    res.tuition.first.content,
+                                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF166534)),
+                                  ),
+                                  Text(
+                                    'Số tiền: ${res.tuition.first.amount} VNĐ • Tình trạng: ${res.tuition.first.status}',
+                                    style: const TextStyle(fontSize: 10.5, color: Color(0xFF15803D)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+
+                    const SizedBox(height: 14),
+
+                    // BỘ LỌC HỌC KỲ (Dải cuộn ngang mượt mà chuẩn grades_detail.tsx)
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: semesters.map((sem) {
+                          final isSelected = sem == _selectedGradeSemester;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: InkWell(
+                              onTap: () {
+                                setState(() {
+                                  _selectedGradeSemester = sem;
+                                });
+                              },
+                              borderRadius: BorderRadius.circular(20),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 200),
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                decoration: BoxDecoration(
+                                  color: isSelected ? const Color(0xFF1D4ED8) : Colors.white,
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(
+                                    color: isSelected ? const Color(0xFF1D4ED8) : const Color(0xFFE2E8F0),
+                                    width: 1.0,
+                                  ),
+                                  boxShadow: isSelected
+                                      ? [
+                                          BoxShadow(
+                                            color: const Color(0xFF1D4ED8).withValues(alpha: 0.2),
+                                            blurRadius: 6,
+                                            offset: const Offset(0, 2),
+                                          )
+                                        ]
+                                      : null,
+                                ),
+                                child: Text(
+                                  sem,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                                    color: isSelected ? Colors.white : const Color(0xFF475569),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+
+                    const SizedBox(height: 12),
+
+                    // THANH TÌM KIẾM MÔN HỌC
+                    Container(
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: TextField(
+                        style: const TextStyle(fontSize: 13),
+                        decoration: InputDecoration(
+                          hintText: 'Tìm theo tên môn học...',
+                          hintStyle: const TextStyle(fontSize: 12.5, color: Color(0xFF94A3B8)),
+                          prefixIcon: const Icon(Icons.search, size: 18, color: Color(0xFF94A3B8)),
+                          suffixIcon: _searchGradeText.isNotEmpty
+                              ? IconButton(
+                                  icon: const Icon(Icons.clear, size: 16, color: Color(0xFF94A3B8)),
+                                  onPressed: () => setState(() => _searchGradeText = ''),
+                                )
+                              : null,
+                          border: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                        ),
+                        onChanged: (val) => setState(() => _searchGradeText = val),
+                      ),
+                    ),
+
+                    const SizedBox(height: 12),
+
+                    // TIÊU ĐỀ DANH SÁCH MÔN VÀ SỐ LƯỢNG
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'Danh sách môn học ($_selectedGradeSemester)',
+                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                        ),
+                        Text(
+                          '${filteredList.length} môn',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    // DANH SÁCH CHI TIẾT TỪNG MÔN HỌC
+                    if (filteredList.isEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(vertical: 30),
+                        alignment: Alignment.center,
+                        child: Text(
+                          _searchGradeText.isNotEmpty
+                              ? 'Không tìm thấy môn học nào khớp với "$_searchGradeText"'
+                              : 'Chưa có dữ liệu điểm cho học kỳ này',
+                          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 13),
+                        ),
+                      )
+                    else
+                      ...filteredList.map((c) {
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 9),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.02),
+                                blurRadius: 4,
+                                offset: const Offset(0, 1),
+                              ),
+                            ],
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              // Hàng 1: Tên môn học & Điểm chữ Huy hiệu
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      c.name,
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: c.badge.bg,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(color: c.badge.border),
+                                    ),
+                                    child: Text(
+                                      c.badge.label,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: c.badge.text,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+
+                              const SizedBox(height: 6),
+
+                              // Hàng 2: Học kỳ & Số tín chỉ & Hệ 4
+                              Row(
+                                children: [
+                                  Text(
+                                    c.semesterLabel,
+                                    style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '•   ${c.credits.toStringAsFixed(0)} Tín chỉ',
+                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF2563EB)),
+                                  ),
+                                  if (c.scale4Score != null) ...[
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      '•   Hệ 4: ${c.scale4Score!.toStringAsFixed(1)}',
+                                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFFD97706)),
+                                    ),
+                                  ],
+                                ],
+                              ),
+
+                              const SizedBox(height: 8),
+
+                              // Hàng 3: Bảng con chi tiết ĐBP - Thi - Tổng kết HP (Chuẩn Cổng TTN)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFF8FAFC),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: const Color(0xFFF1F5F9)),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      'ĐBP: ${c.componentScore != null ? c.componentScore!.toStringAsFixed(1) : "-"}',
+                                      style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                                    ),
+                                    Text(
+                                      'Thi: ${c.examScore != null ? c.examScore!.toStringAsFixed(1) : "Chưa thi"}',
+                                      style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                                    ),
+                                    Text(
+                                      'HP (Hệ 10): ${c.finalScore != null ? c.finalScore!.toStringAsFixed(1) : (c.isInProgress ? "Đang học" : "-")}',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.bold,
+                                        color: c.finalScore != null && c.finalScore! >= 4.0
+                                            ? const Color(0xFF16A34A)
+                                            : (c.isInProgress ? const Color(0xFF64748B) : const Color(0xFFDC2626)),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+
+                    const SizedBox(height: 20),
+                  ],
+                ),
               ),
             ),
+
+            // Bottom Navigation Bar
             _buildBottomBar(activeIndex: 3, allowNav: allowNav),
           ],
         ),
@@ -3604,10 +5174,8 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     return Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
-        top: false,
         child: Column(
           children: [
-            _buildStatusBar(),
             Expanded(
               child: ListView(
                 padding: const EdgeInsets.all(18),
@@ -3662,6 +5230,15 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                   ),
                   const SizedBox(height: 20),
 
+                  if (planner.isAdmin) ...[
+                    _buildProfileTile(
+                      Icons.admin_panel_settings_rounded,
+                      'Bảng Điều Khiển Quản Trị Viên (Admin Panel)',
+                      () => _showAdminPanelModal(context),
+                      iconColor: const Color(0xFF7C3AED),
+                    ),
+                  ],
+
                   _buildProfileTile(Icons.event_note, 'Lịch thi kết thúc học phần', () {
                     _showExamScheduleModal(context);
                   }),
@@ -3671,16 +5248,27 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                   _buildProfileTile(Icons.people, 'Danh sách sinh viên CNTT K23', () {
                     _showStudentSelectionSheet(context);
                   }),
-                  _buildProfileTile(Icons.sync, 'Đồng bộ Google Calendar', () {
-                    final ics = IcalExportService.generateIcsContent(
-                      planName: planner.activePlan.name,
-                      sections: planner.activePlan.selectedSections.values.toList(),
-                    );
-                    Clipboard.setData(ClipboardData(text: ics));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('✅ Đã sao chép file lịch iCal!')),
-                    );
+                  _buildProfileTile(Icons.sync, 'Đồng bộ Lịch Học (iCal & Google Calendar)', () {
+                    _showSyncTimetableModal(context);
                   }),
+
+                  const Divider(height: 28),
+                  ListTile(
+                    leading: const Icon(Icons.logout_rounded, color: Color(0xFFDC2626), size: 20),
+                    title: const Text('Đăng xuất khỏi hệ thống', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFFDC2626))),
+                    subtitle: Text(
+                      planner.isAdmin ? 'Tài khoản Quản trị viên: ${planner.adminProfile?['fullName'] ?? "Admin"}' : 'Mã SV: $_activeStudentId',
+                      style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                    ),
+                    trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: Color(0xFFDC2626)),
+                    onTap: () {
+                      planner.logout();
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('👋 Đã đăng xuất khỏi hệ thống thành công!')),
+                      );
+                    },
+                    contentPadding: EdgeInsets.zero,
+                  ),
                 ],
               ),
             ),
@@ -3691,42 +5279,13 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  Widget _buildProfileTile(IconData icon, String title, VoidCallback onTap) {
+  Widget _buildProfileTile(IconData icon, String title, VoidCallback onTap, {Color? iconColor}) {
     return ListTile(
-      leading: Icon(icon, color: const Color(0xFF1D4ED8), size: 20),
+      leading: Icon(icon, color: iconColor ?? const Color(0xFF1D4ED8), size: 20),
       title: Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
       trailing: const Icon(Icons.chevron_right, size: 18, color: Color(0xFF94A3B8)),
       onTap: onTap,
       contentPadding: EdgeInsets.zero,
-    );
-  }
-
-  // --- Status bar chuẩn iPhone (9:41, wifi, pin) ---
-  Widget _buildStatusBar() {
-    return Container(
-      padding: const EdgeInsets.only(top: 14, left: 24, right: 24, bottom: 6),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          const Text(
-            '9:41',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.bold,
-              color: Colors.black,
-            ),
-          ),
-          Row(
-            children: const [
-              Icon(Icons.signal_cellular_alt, size: 14, color: Colors.black),
-              SizedBox(width: 4),
-              Icon(Icons.wifi, size: 14, color: Colors.black),
-              SizedBox(width: 4),
-              Icon(Icons.battery_full, size: 16, color: Colors.black),
-            ],
-          ),
-        ],
-      ),
     );
   }
 
@@ -3754,7 +5313,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
             onTap: allowNav ? () => setState(() => _currentNavIndex = 1) : null,
           ),
           _buildBottomNavItem(
-            icon: Icons.app_registration_rounded,
+            icon: Icons.apps_rounded,
             label: 'Đăng ký TC',
             isActive: activeIndex == 2,
             onTap: allowNav ? () => setState(() => _currentNavIndex = 2) : null,
@@ -4028,12 +5587,14 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                           'period': '$startPeriod-${startPeriod + periodLength - 1}',
                           'room': roomCtrl.text.trim().isNotEmpty ? roomCtrl.text.trim() : 'P.Tự chọn',
                           'lecturer': lecturerCtrl.text.trim().isNotEmpty ? lecturerCtrl.text.trim() : 'Giảng viên',
-                          'activeWeeks': applyAllWeeks ? List.generate(16, (i) => i + 1) : [_selectedWeekNumber],
+                          'activeWeeks': applyAllWeeks ? List.generate(25, (i) => i + 1) : [_selectedWeekNumber],
                           'isCustom': true,
                         };
                         TTNDatabase.addCustomTimetableEvent(_activeStudentId, newEvent);
                         Navigator.pop(sheetCtx);
-                        setState(() {});
+                        setState(() {
+                          _timetableSelectedDay = selectedDay;
+                        });
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(content: Text('✓ Đã thêm "$title" vào Thời khóa biểu!')),
                         );
@@ -4748,6 +6309,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     final nameCtrl = TextEditingController();
     final majorCtrl = TextEditingController(text: 'Công nghệ thông tin');
     final cohortCtrl = TextEditingController(text: 'K23');
+    final pwdCtrl = TextEditingController();
 
     showDialog(
       context: context,
@@ -4778,6 +6340,11 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                 controller: cohortCtrl,
                 decoration: const InputDecoration(labelText: 'Khóa học', hintText: 'VD: K23, K24...', isDense: true),
               ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: pwdCtrl,
+                decoration: const InputDecoration(labelText: 'Mật khẩu tài khoản (Để trống: theo ngày sinh)', hintText: 'VD: 21112005...', isDense: true),
+              ),
             ],
           ),
         ),
@@ -4799,6 +6366,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                 fullName: name,
                 major: majorCtrl.text.trim(),
                 cohort: cohortCtrl.text.trim(),
+                password: pwdCtrl.text.trim().isNotEmpty ? pwdCtrl.text.trim() : null,
               );
               Navigator.pop(ctx);
               setSheetState(() {});
@@ -4819,12 +6387,13 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     final nameCtrl = TextEditingController(text: student['fullName'] as String? ?? '');
     final majorCtrl = TextEditingController(text: student['major'] as String? ?? 'Công nghệ thông tin');
     final cohortCtrl = TextEditingController(text: student['cohort'] as String? ?? 'K23');
+    final pwdCtrl = TextEditingController(text: TTNDatabase.getPasswordForStudent(id));
 
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: Text('Sửa Thông Tin: $id', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        title: Text('Sửa Thông Tin & Mật Khẩu: $id', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -4843,6 +6412,15 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                 controller: cohortCtrl,
                 decoration: const InputDecoration(labelText: 'Khóa học', isDense: true),
               ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: pwdCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Mật khẩu đăng nhập (Mặc định: ngày sinh ddmmyyyy)',
+                  hintText: 'Nhập mật khẩu mới cho sinh viên...',
+                  isDense: true,
+                ),
+              ),
             ],
           ),
         ),
@@ -4859,11 +6437,14 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                 major: majorCtrl.text.trim(),
                 cohort: cohortCtrl.text.trim(),
               );
+              if (pwdCtrl.text.trim().isNotEmpty) {
+                TTNDatabase.setPasswordForStudent(id, pwdCtrl.text.trim());
+              }
               Navigator.pop(ctx);
               setSheetState(() {});
               setState(() {});
               ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('✓ Đã cập nhật sinh viên "$name"!')),
+                SnackBar(content: Text('✓ Đã cập nhật sinh viên "$name" ($id)!')),
               );
             },
             child: const Text('Cập nhật'),
@@ -4909,7 +6490,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
   // MODULE CRUD: PHƯƠNG ÁN / KẾ HOẠCH HỌC TẬP (PLANS CRUD)
   // ===========================================================================
 
-  void _showCreatePlanDialog(PlannerProvider planner) {
+  void showCreatePlanDialog(PlannerProvider planner) {
     final ctrl = TextEditingController(text: 'Phương án ${planner.plans.length + 1}');
     showDialog(
       context: context,
@@ -4937,7 +6518,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  void _showRenamePlanDialog(PlannerProvider planner) {
+  void showRenamePlanDialog(PlannerProvider planner) {
     final ctrl = TextEditingController(text: planner.activePlan.name);
     showDialog(
       context: context,
@@ -4965,7 +6546,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  void _confirmDeletePlanDialog(PlannerProvider planner) {
+  void confirmDeletePlanDialog(PlannerProvider planner) {
     final current = planner.activePlan;
     showDialog(
       context: context,
@@ -4990,7 +6571,7 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
     );
   }
 
-  void _showConfirmRegistrationDialog([PlannerProvider? plannerParam, int? totalCreditsParam]) {
+  void showConfirmRegistrationDialog([PlannerProvider? plannerParam, int? totalCreditsParam]) {
     final planner = plannerParam ?? context.read<PlannerProvider>();
     final currentMsv = widget.studentId ?? planner.profile.studentId;
     final ttnStudent = TTNDatabase.getStudent(currentMsv);
@@ -5220,6 +6801,31 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
               'phong1': phong1,
               'isScheduled': ngay1.isNotEmpty || phong1.isNotEmpty,
             });
+          }
+
+          // Thêm các môn sinh viên đã đăng ký từ Tab Đăng ký môn học nếu chưa có
+          for (final reg in _registeredCourses) {
+            final regCode = reg['code'] as String;
+            if (!examRows.any((r) => r['code'] == regCode)) {
+              final examInfo = TTNDatabase.getExamScheduleForCourse(regCode, _activeStudentId);
+              final buoi1 = examInfo['buoi1'] as String? ?? '';
+              final ngay1 = examInfo['ngay1'] as String? ?? '';
+              final phong1 = examInfo['phong1'] as String? ?? '';
+              final fee = (reg['credits'] as num? ?? 2.0).toDouble() * 619000.0;
+              examRows.add({
+                'tt': examRows.length + 1,
+                'code': regCode,
+                'classId': '${regCode}_${reg['group'] ?? "01"}',
+                'className': reg['className'] ?? 'K68CNTT',
+                'name': reg['name'] as String,
+                'fee': fee,
+                'isPaid': true,
+                'buoi1': buoi1,
+                'ngay1': ngay1,
+                'phong1': phong1,
+                'isScheduled': ngay1.isNotEmpty || phong1.isNotEmpty,
+              });
+            }
           }
 
           if (_activeStudentId.contains('23103035')) {
@@ -5577,6 +7183,337 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
   }
 
   // ===========================================================================
+  // MODAL: TRUNG TÂM ĐỒNG BỘ THỜI KHÓA BIỂU & LỊCH HỌC
+  // Tự động xuất .ics chuẩn iCalendar cho Google Calendar, Apple Calendar, Outlook
+  // và hỗ trợ đồng bộ trực tiếp từ Cổng đào tạo ttn.edu.vn cho mọi sinh viên
+  // ===========================================================================
+  void _showSyncTimetableModal(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => StatefulBuilder(
+        builder: (modalContext, setModalState) {
+          final studentId = _activeStudentId;
+          final studentName = _currentStudentName;
+          final allRows = TTNDatabase.getStudentTimetableRows(studentId);
+          final totalLessons = allRows.length;
+          final uniqueCourses = allRows.map((r) => (r['name'] ?? r['rawTitle'] ?? '').toString()).where((s) => s.isNotEmpty).toSet().length;
+
+          return Container(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(context).size.height * 0.88,
+            ),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Thanh kéo modal
+                Center(
+                  child: Container(
+                    margin: const EdgeInsets.only(top: 10, bottom: 8),
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFCBD5E1),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+
+                // Header
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFEFF6FF),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.sync_rounded, color: Color(0xFF1D4ED8), size: 24),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Trung Tâm Đồng Bộ Lịch Học',
+                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'MSSV: $studentId • $studentName',
+                              style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded, color: Color(0xFF64748B)),
+                        onPressed: () => Navigator.of(modalContext).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+
+                // Nội dung cuộn
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // Card tóm tắt dữ liệu lịch học
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text('TRẠNG THÁI LỊCH HỌC', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Color(0xFF64748B), letterSpacing: 0.5)),
+                                    const SizedBox(height: 4),
+                                    Text('$uniqueCourses môn học • $totalLessons buổi học', style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+                                    const SizedBox(height: 2),
+                                    const Text('Học kỳ 1 • Khóa K23 Đại học Tây Nguyên', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                                  ],
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFDCFCE7),
+                                  borderRadius: BorderRadius.circular(20),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.check_circle, size: 13, color: Color(0xFF15803D)),
+                                    SizedBox(width: 4),
+                                    Text('Sẵn sàng', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF15803D))),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 18),
+
+                        const Text(
+                          'TÙY CHỌN ĐỒNG BỘ LỊCH',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5),
+                        ),
+                        const SizedBox(height: 10),
+
+                        // Tùy chọn 1: Tải file .ics iCalendar
+                        _buildSyncActionTile(
+                          icon: Icons.calendar_month_rounded,
+                          iconColor: const Color(0xFF0284C7),
+                          iconBg: const Color(0xFFE0F2FE),
+                          title: 'Tải File Lịch .ics (Google & Apple Calendar)',
+                          subtitle: 'File chuẩn iCalendar chứa $totalLessons buổi học, phòng học, giảng viên, link Meet & nhắc hẹn 15p.',
+                          buttonText: 'Tải .ics Ngay',
+                          buttonColor: const Color(0xFF0284C7),
+                          onPressed: () {
+                            final icsContent = IcalExportService.generateIcsFromTimetableRows(
+                              studentId: studentId,
+                              studentName: studentName,
+                              rows: allRows,
+                            );
+                            downloadStringAsFile(icsContent, 'LichHoc_TTN_$studentId.ics', 'text/calendar;charset=utf-8');
+                            Clipboard.setData(ClipboardData(text: icsContent));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('✅ Đã tải file LichHoc_TTN_$studentId.ics ($totalLessons buổi học)! Bạn có thể mở trực tiếp trên máy.'),
+                                backgroundColor: const Color(0xFF0284C7),
+                                duration: const Duration(seconds: 4),
+                              ),
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+
+                        // Tùy chọn 2: Mở Google Calendar Web
+                        _buildSyncActionTile(
+                          icon: Icons.open_in_new_rounded,
+                          iconColor: const Color(0xFF16A34A),
+                          iconBg: const Color(0xFFDCFCE7),
+                          title: 'Mở Google Calendar (Nhập Lịch 1-Click)',
+                          subtitle: 'Tải file .ics và mở ngay giao diện Cài đặt nhập lịch (Import) của Google Calendar.',
+                          buttonText: 'Mở Google Calendar',
+                          buttonColor: const Color(0xFF16A34A),
+                          onPressed: () {
+                            final icsContent = IcalExportService.generateIcsFromTimetableRows(
+                              studentId: studentId,
+                              studentName: studentName,
+                              rows: allRows,
+                            );
+                            downloadStringAsFile(icsContent, 'LichHoc_TTN_$studentId.ics', 'text/calendar;charset=utf-8');
+                            openBrowserUrl('https://calendar.google.com/calendar/u/0/r/settings/export');
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('🚀 Đang mở Google Calendar! Chọn file LichHoc vừa tải về để nhập lịch.'),
+                                backgroundColor: Color(0xFF16A34A),
+                                duration: Duration(seconds: 4),
+                              ),
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+
+                        // Tùy chọn 3: Sao chép link đăng ký lịch (Webcal URL)
+                        _buildSyncActionTile(
+                          icon: Icons.link_rounded,
+                          iconColor: const Color(0xFF7C3AED),
+                          iconBg: const Color(0xFFF3E8FF),
+                          title: 'Đăng Ký Lịch Tự Động (Webcal Link)',
+                          subtitle: 'Đăng ký theo dõi (Subscribe) trên iPhone / Android để lịch tự động cập nhật khi có thay đổi.',
+                          buttonText: 'Sao Chép Link Webcal',
+                          buttonColor: const Color(0xFF7C3AED),
+                          onPressed: () {
+                            final webcalUrl = 'http://localhost/api/student/ical/$studentId';
+                            Clipboard.setData(ClipboardData(text: webcalUrl));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('📋 Đã sao chép link Webcal: $webcalUrl\nDán vào "Thêm từ URL" trong Google/Apple Calendar!'),
+                                backgroundColor: const Color(0xFF7C3AED),
+                                duration: const Duration(seconds: 4),
+                              ),
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+
+                        // Tùy chọn 4: Làm mới & Đồng bộ từ Cổng TTN
+                        _buildSyncActionTile(
+                          icon: Icons.cloud_sync_rounded,
+                          iconColor: const Color(0xFFEA580C),
+                          iconBg: const Color(0xFFFFEDD5),
+                          title: 'Đồng Bộ Lại Từ Cổng Đào Tạo TTN',
+                          subtitle: 'Kết nối trực tiếp ttn.edu.vn để tải thời khóa biểu mới nhất cho $studentName ($studentId).',
+                          buttonText: 'Đồng Bộ Ngay',
+                          buttonColor: const Color(0xFFEA580C),
+                          onPressed: () async {
+                            Navigator.of(modalContext).pop();
+                            await _fetchStudentTimetableFromWeb(studentId, showMessage: true);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildSyncActionTile({
+    required IconData icon,
+    required Color iconColor,
+    required Color iconBg,
+    required String title,
+    required String subtitle,
+    required String buttonText,
+    required Color buttonColor,
+    required VoidCallback onPressed,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.02),
+            blurRadius: 4,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: iconBg,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, color: iconColor, size: 20),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: Color(0xFF64748B),
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: buttonColor,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 9),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                elevation: 0,
+              ),
+              icon: Icon(icon, size: 15),
+              label: Text(
+                buttonText,
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+              ),
+              onPressed: onPressed,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ===========================================================================
   // MODAL: CHỌN TUẦN HỌC (Tự động tính ngày cho mọi tuần trong học kỳ)
   // ===========================================================================
   void _showWeekSelectionSheet(BuildContext context) {
@@ -5687,6 +7624,275 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
           ),
         );
       },
+    );
+  }
+
+  // ===========================================================================
+  // MODAL: BẢNG ĐIỀU KHIỂN QUẢN TRỊ VIÊN (ADMIN CONTROL PANEL)
+  // ===========================================================================
+  void _showAdminPanelModal(BuildContext context) {
+    final planner = context.read<PlannerProvider>();
+    final adminName = planner.adminProfile?['fullName'] ?? 'TS. Trần Quản Trị';
+    final adminRole = planner.adminProfile?['role'] ?? 'Trưởng phòng Đào tạo ĐH Tây Nguyên';
+    final adminEmail = planner.adminProfile?['email'] ?? 'admin@ttn.edu.vn';
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => Container(
+        height: MediaQuery.of(context).size.height * 0.85,
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        child: Column(
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 44,
+              height: 4,
+              decoration: BoxDecoration(
+                color: const Color(0xFFCBD5E1),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // Header Admin
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Row(
+                children: [
+                  Container(
+                    width: 46,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFF7C3AED), Color(0xFFA855F7)],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ),
+                      borderRadius: BorderRadius.circular(14),
+                      boxShadow: [
+                        BoxShadow(
+                          color: const Color(0xFF7C3AED).withValues(alpha: 0.3),
+                          blurRadius: 8,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: const Center(
+                      child: Icon(Icons.admin_panel_settings_rounded, color: Colors.white, size: 26),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Text(
+                              'BẢNG ĐIỀU KHIỂN QUẢN TRỊ',
+                              style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: Color(0xFF5B21B6)),
+                            ),
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFEDE9FE),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Text('ADMIN', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Color(0xFF7C3AED))),
+                            ),
+                          ],
+                        ),
+                        Text(adminName, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+                        Text('$adminRole • $adminEmail', style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)), overflow: TextOverflow.ellipsis),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, color: Color(0xFF64748B)),
+                    onPressed: () => Navigator.pop(sheetCtx),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            const Divider(height: 1),
+
+            // Nội dung cuộn
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.all(20),
+                children: [
+                  // Thống kê nhanh
+                  const Text('THỐNG KÊ HỆ THỐNG ĐÀO TẠO', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5)),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      _buildAdminStatCard('83+', 'Sinh viên TTN', Icons.people_alt_rounded, const Color(0xFF1D4ED8), const Color(0xFFEFF6FF)),
+                      const SizedBox(width: 10),
+                      _buildAdminStatCard('59', 'Đang theo học', Icons.school_rounded, const Color(0xFF16A34A), const Color(0xFFF0FDF4)),
+                      const SizedBox(width: 10),
+                      _buildAdminStatCard('100%', 'TKB Chuẩn Web', Icons.check_circle_rounded, const Color(0xFF7C3AED), const Color(0xFFF5F3FF)),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+
+                  // Nhóm tính năng Quản lý
+                  const Text('CÔNG CỤ QUẢN TRỊ VIÊN', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF64748B), letterSpacing: 0.5)),
+                  const SizedBox(height: 10),
+
+                  // 1. Quản lý danh sách sinh viên & Mật khẩu
+                  _buildAdminActionTile(
+                    icon: Icons.manage_accounts_rounded,
+                    color: const Color(0xFF1D4ED8),
+                    title: 'Quản Lý Danh Sách Sinh Viên & Mật Khẩu',
+                    subtitle: 'Xem 83+ sinh viên, tìm kiếm, sửa thông tin, đặt lại mật khẩu và xóa sinh viên',
+                    onTap: () {
+                      Navigator.pop(sheetCtx);
+                      _showStudentSelectionSheet(context);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 2. Thêm sinh viên mới
+                  _buildAdminActionTile(
+                    icon: Icons.person_add_rounded,
+                    color: const Color(0xFF16A34A),
+                    title: 'Thêm Sinh Viên Mới Vào Hệ Thống',
+                    subtitle: 'Nhập MSSV, Họ tên, Ngành học, Khóa và mật khẩu tài khoản sinh viên',
+                    onTap: () {
+                      Navigator.pop(sheetCtx);
+                      _showAddStudentDialog((fn) => setState(fn));
+                    },
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 3. Đồng bộ TKB từ Web TTN
+                  _buildAdminActionTile(
+                    icon: Icons.cloud_sync_rounded,
+                    color: const Color(0xFFEA580C),
+                    title: 'Đồng Bộ TKB Web Trường TTN Trực Tiếp',
+                    subtitle: 'Gửi yêu cầu crawler lấy TKB thời gian thực cho sinh viên hiện tại ($_activeStudentId)',
+                    onTap: () {
+                      Navigator.pop(sheetCtx);
+                      _fetchStudentTimetableFromWeb(_activeStudentId, showMessage: true);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+
+                  // 4. Xem TKB dưới góc nhìn sinh viên
+                  _buildAdminActionTile(
+                    icon: Icons.preview_rounded,
+                    color: const Color(0xFF0284C7),
+                    title: 'Xem Trước App Theo Góc Nhìn Sinh Viên',
+                    subtitle: 'Xem toàn bộ giao diện thời khóa biểu, lịch thi và điểm của sinh viên hiện tại',
+                    onTap: () {
+                      Navigator.pop(sheetCtx);
+                      setState(() => _currentNavIndex = 1);
+                    },
+                  ),
+                  const SizedBox(height: 24),
+                  const Divider(height: 1),
+                  const SizedBox(height: 16),
+
+                  // Nút Đăng xuất Admin
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFFFEF2F2),
+                      foregroundColor: const Color(0xFFDC2626),
+                      elevation: 0,
+                      side: const BorderSide(color: Color(0xFFFCA5A5)),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    icon: const Icon(Icons.logout_rounded, size: 18),
+                    label: const Text('Đăng Xuất Khỏi Quyền Quản Trị Viên (Admin)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5)),
+                    onPressed: () {
+                      Navigator.pop(sheetCtx);
+                      planner.logout();
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('👋 Đã đăng xuất khỏi tài khoản Quản trị viên!')),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAdminStatCard(String value, String label, IconData icon, Color color, Color bg) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: color.withValues(alpha: 0.2)),
+        ),
+        child: Column(
+          children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(height: 6),
+            Text(value, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: color)),
+            const SizedBox(height: 2),
+            Text(label, style: const TextStyle(fontSize: 10, color: Color(0xFF64748B), fontWeight: FontWeight.w500), textAlign: TextAlign.center, maxLines: 1),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAdminActionTile({
+    required IconData icon,
+    required Color color,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF8FAFC),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0xFFE2E8F0)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(9),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(icon, size: 20, color: color),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+                  const SizedBox(height: 2),
+                  Text(subtitle, style: const TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                ],
+              ),
+            ),
+            const Icon(Icons.arrow_forward_ios_rounded, size: 13, color: Color(0xFF94A3B8)),
+          ],
+        ),
+      ),
     );
   }
 
@@ -5890,9 +8096,19 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
                                   ],
                                 ],
                               ),
-                              subtitle: Text(
-                                '$id • $cohort $major • ${hasSchedule ? "${stRows.length} buổi học" : "Chưa có TKB"}',
-                                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                              subtitle: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '$id • $cohort $major • ${hasSchedule ? "${stRows.length} buổi học" : "Chưa có TKB"}',
+                                    style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '🔑 Mật khẩu app: ${TTNDatabase.getPasswordForStudent(id)}',
+                                    style: const TextStyle(fontSize: 10.5, color: Color(0xFF1D4ED8), fontWeight: FontWeight.bold),
+                                  ),
+                                ],
                               ),
                               trailing: Row(
                                 mainAxisSize: MainAxisSize.min,
@@ -5964,4 +8180,20 @@ class _UniPlanMobileAppScreenState extends State<UniPlanMobileAppScreen> {
       ),
     );
   }
+}
+
+class _UniPlanDiagonalPainter extends CustomPainter {
+  final Color color;
+  _UniPlanDiagonalPainter(this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.0;
+    canvas.drawLine(Offset.zero, Offset(size.width, size.height), paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

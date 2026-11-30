@@ -606,23 +606,11 @@ class _TayNguyenPortalScreenState extends State<TayNguyenPortalScreen> with Sing
     // Mật khẩu không bắt buộc khi vào xem thông tin/kết quả học tập, chỉ cần Mã SV và Ngày sinh là được
     final inputPassword = _passwordController.text.trim();
     if (inputPassword.isNotEmpty) {
-      final bDateRaw = TTNDatabase.getBirthDateForStudent(rawId).replaceAll('/', '');
-      if (inputPassword == bDateRaw) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('⚠️ Mật khẩu không phải là ngày sinh! Vui lòng nhập đúng mật khẩu đã tạo trên hệ thống cho SV $rawId.'),
-            backgroundColor: const Color(0xFFDC2626),
-            duration: const Duration(seconds: 4),
-          ),
-        );
-        return;
-      }
-
       final isPasswordValid = TTNDatabase.verifyPassword(rawId, inputPassword);
       if (!isPasswordValid) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('❌ Mật khẩu không chính xác cho sinh viên $rawId! Vui lòng nhập đúng mật khẩu đã tạo trên hệ thống.'),
+            content: Text('❌ Mật khẩu không chính xác cho sinh viên $rawId! Vui lòng nhập đúng mật khẩu (mặc định là ngày sinh ddmmyyyy).'),
             backgroundColor: const Color(0xFFDC2626),
             duration: const Duration(seconds: 4),
           ),
@@ -799,20 +787,13 @@ class _TayNguyenPortalScreenState extends State<TayNguyenPortalScreen> with Sing
                         });
                         return;
                       }
-                      final bDateRaw = TTNDatabase.getBirthDateForStudent(currentMsv).replaceAll('/', '');
-                      if (input == bDateRaw) {
-                        setDlgState(() {
-                          errorMessage = '❌ Mật khẩu không phải là ngày sinh! Vui lòng nhập đúng mật khẩu đã tạo trên hệ thống.';
-                        });
-                        return;
-                      }
                       if (TTNDatabase.verifyPassword(currentMsv, input)) {
                         _passwordController.text = input;
                         _verifiedPasswordStudentId = currentMsv;
                         Navigator.of(ctx).pop(true);
                       } else {
                         setDlgState(() {
-                          errorMessage = '❌ Mật khẩu không chính xác cho sinh viên $currentMsv!';
+                          errorMessage = '❌ Mật khẩu không chính xác cho sinh viên $currentMsv! (Mặc định: ngày sinh ddmmyyyy)';
                         });
                       }
                     },
@@ -856,20 +837,13 @@ class _TayNguyenPortalScreenState extends State<TayNguyenPortalScreen> with Sing
                     });
                     return;
                   }
-                  final bDateRaw = TTNDatabase.getBirthDateForStudent(currentMsv).replaceAll('/', '');
-                  if (input == bDateRaw) {
-                    setDlgState(() {
-                      errorMessage = '❌ Mật khẩu không phải là ngày sinh! Vui lòng nhập đúng mật khẩu đã tạo trên hệ thống.';
-                    });
-                    return;
-                  }
                   if (TTNDatabase.verifyPassword(currentMsv, input)) {
                     _passwordController.text = input;
                     _verifiedPasswordStudentId = currentMsv;
                     Navigator.of(ctx).pop(true);
                   } else {
                     setDlgState(() {
-                      errorMessage = '❌ Mật khẩu không chính xác cho sinh viên $currentMsv!';
+                      errorMessage = '❌ Mật khẩu không chính xác cho sinh viên $currentMsv! (Mặc định: ngày sinh ddmmyyyy)';
                     });
                   }
                 },

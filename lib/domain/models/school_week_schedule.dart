@@ -13,6 +13,7 @@ class ScheduleLessonItem {
   final Color badgeColor;
   final String? classGroup;
   final String? rawTitle;
+  final String? onlineMeeting;
 
   ScheduleLessonItem({
     required this.courseName,
@@ -22,6 +23,7 @@ class ScheduleLessonItem {
     required this.badgeColor,
     this.classGroup,
     this.rawTitle,
+    this.onlineMeeting,
   });
 
   /// Parse startPeriod và length từ periodString
@@ -170,6 +172,7 @@ class SchoolWeekSchedule {
       final courseName = r['rawTitle'] ?? r['name'] ?? 'Môn học';
       final room = r['room'] as String? ?? '';
       final lecturer = r['lecturer'] as String?;
+      final onlineMeeting = r['onlineMeeting'] as String?;
       final color = colors[courseName.hashCode.abs() % colors.length];
 
       final lesson = ScheduleLessonItem(
@@ -179,6 +182,7 @@ class SchoolWeekSchedule {
         periodString: period,
         badgeColor: color,
         rawTitle: r['rawTitle'],
+        onlineMeeting: onlineMeeting,
       );
 
       if (grid.containsKey(session) && grid[session]!.containsKey(day)) {

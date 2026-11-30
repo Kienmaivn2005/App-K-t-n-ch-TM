@@ -58,6 +58,101 @@ class IcalExportService {
     return sb.toString();
   }
 
+  /// Sinh nội dung file iCalendar (.ics) trực tiếp từ danh sách hàng thời khóa biểu sinh viên thực tế (UniPlan / Cổng TTN)
+  /// Hỗ trợ đầy đủ môn học, phòng học, giảng viên, mã phòng học trực tuyến Google Meet và nhắc giờ trước 15 phút.
+  static String generateIcsFromTimetableRows({
+    required String studentId,
+    required String studentName,
+    required List<Map<String, dynamic>> rows,
+  }) {
+    final sb = StringBuffer();
+    sb.writeln('BEGIN:VCALENDAR');
+    sb.writeln('VERSION:2.0');
+    sb.writeln('PRODID:-//UniPlan TTN//Thoi Khoa Bieu Sinh Vien//VI');
+    sb.writeln('CALSCALE:GREGORIAN');
+    sb.writeln('METHOD:PUBLISH');
+    sb.writeln('X-WR-CALNAME:UniPlan TTN - $studentName ($studentId)');
+    sb.writeln('X-WR-TIMEZONE:Asia/Ho_Chi_Minh');
+
+    final now = DateTime.now();
+
+    for (int idx = 0; idx < rows.length; idx++) {
+      final r = rows[idx];
+      final courseName = (r['rawTitle'] ?? r['name'] ?? 'Môn học').toString();
+      final room = (r['room'] ?? 'Chưa xếp').toString();
+      final lecturer = (r['lecturer'] ?? '').toString();
+      final periodStr = (r['period'] ?? '1-4').toString();
+      final dateStr = (r['date'] ?? '').toString(); // dd/MM/yyyy
+      final onlineMeeting = (r['onlineMeeting'] ?? '').toString();
+
+      DateTime eventDate;
+      if (dateStr.isNotEmpty && dateStr.contains('/')) {
+        final parts = dateStr.split('/');
+        final d = int.tryParse(parts[0]) ?? now.day;
+        final m = int.tryParse(parts[1]) ?? now.month;
+        final y = int.tryParse(parts[2]) ?? now.year;
+        eventDate = DateTime(y, m, d);
+      } else {
+        final dayIndex = r['day'] as int? ?? 2;
+        final offset = dayIndex == 8 ? 6 : (dayIndex - 2);
+        eventDate = now.add(Duration(days: offset));
+      }
+
+      int startP = 1;
+      int endP = 4;
+      if (periodStr.contains('-')) {
+        final pParts = periodStr.split('-');
+        startP = int.tryParse(pParts[0]) ?? 1;
+        endP = int.tryParse(pParts[1]) ?? 4;
+      } else {
+        startP = int.tryParse(periodStr) ?? 1;
+        endP = startP;
+      }
+
+      final startTime = _getPeriodStartTime(startP);
+      final endTime = _getPeriodEndTime(endP);
+
+      final dtStartStr = _formatIcsDateTime(eventDate, startTime.$1, startTime.$2);
+      final dtEndStr = _formatIcsDateTime(eventDate, endTime.$1, endTime.$2);
+      final uid = '${studentId}_${eventDate.year}${eventDate.month}${eventDate.day}_${startP}_$idx@ttn.edu.vn';
+
+      final descSb = StringBuffer();
+      descSb.write('Môn học: ${_escapeIcs(courseName)}\\n');
+      descSb.write('Thời gian: Tiết $periodStr ($dtStartStr - $dtEndStr)\\n');
+      if (lecturer.isNotEmpty) descSb.write('Giảng viên: ${_escapeIcs(lecturer)}\\n');
+      descSb.write('Phòng học: ${_escapeIcs(room)}\\n');
+      if (onlineMeeting.isNotEmpty) descSb.write('Họp trực tuyến: ${_escapeIcs(onlineMeeting)}\\n');
+      descSb.write('Cổng Đào tạo Trường Đại học Tây Nguyên');
+
+      String location = room.contains('Online') ? 'Phòng học trực tuyến' : 'Phòng $room, Trường ĐH Tây Nguyên';
+      if (onlineMeeting.isNotEmpty) {
+        location = '$location ($onlineMeeting)';
+      }
+
+      sb.writeln('BEGIN:VEVENT');
+      sb.writeln('UID:$uid');
+      sb.writeln('DTSTAMP:${_formatIcsDateTime(now, 0, 0)}');
+      sb.writeln('DTSTART:$dtStartStr');
+      sb.writeln('DTEND:$dtEndStr');
+      sb.writeln('SUMMARY:${_escapeIcs(courseName)} (Tiết $periodStr)');
+      sb.writeln('DESCRIPTION:$descSb');
+      sb.writeln('LOCATION:${_escapeIcs(location)}');
+      sb.writeln('STATUS:CONFIRMED');
+
+      // Nhắc nhở trước 15 phút
+      sb.writeln('BEGIN:VALARM');
+      sb.writeln('TRIGGER:-PT15M');
+      sb.writeln('ACTION:DISPLAY');
+      sb.writeln('DESCRIPTION:Sắp đến giờ học $courseName tại phòng $room');
+      sb.writeln('END:VALARM');
+
+      sb.writeln('END:VEVENT');
+    }
+
+    sb.writeln('END:VCALENDAR');
+    return sb.toString();
+  }
+
   static (int, int) _getPeriodStartTime(int period) {
     switch (period) {
       case 1:

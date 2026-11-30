@@ -3,20 +3,19 @@ import 'package:uniplan_ai/services/ttn_database.dart';
 
 void main() {
   group('Timetable Week & Day Sync Tests', () {
-    test('MSSV 23103035 in Week 14: Week Schedule and Day Schedule are empty (0 classes)', () {
+    test('MSSV 23103035 in Week 14: Week Schedule and Day Schedule have 9 classes matching TTN Web', () {
       final rowsW14 = TTNDatabase.getStudentTimetableRows('23103035', null, null, 14);
-      expect(rowsW14.isEmpty, isTrue);
+      expect(rowsW14.length, equals(9));
 
       final scheduleW14 = TTNDatabase.getStudentSchoolWeekSchedule('23103035', 14);
-      expect(scheduleW14.isEmptyWeek, isTrue);
-      expect(scheduleW14.totalLessonsCount, equals(0));
+      expect(scheduleW14.isEmptyWeek, isFalse);
+      expect(scheduleW14.totalLessonsCount, equals(9));
+    });
 
-      // Check all days 2..8
-      for (int day = 2; day <= 8; day++) {
-        expect(scheduleW14.getLessons('Sáng', day).isEmpty, isTrue);
-        expect(scheduleW14.getLessons('Chiều', day).isEmpty, isTrue);
-        expect(scheduleW14.getLessons('Tối', day).isEmpty, isTrue);
-      }
+    test('MSSV 23103035 in Week 22 (Tuần nghỉ học kỳ): Week Schedule is empty (0 classes)', () {
+      final scheduleW22 = TTNDatabase.getStudentSchoolWeekSchedule('23103035', 22);
+      expect(scheduleW22.isEmptyWeek, isTrue);
+      expect(scheduleW22.totalLessonsCount, equals(0));
     });
 
     test('MSSV 23103035 in Week 12: Week Schedule and Day Schedule have 9 classes', () {
